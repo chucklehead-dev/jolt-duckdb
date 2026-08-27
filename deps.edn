@@ -1,11 +1,10 @@
 {:paths ["clj"]
 
- ;; Local db.driver SPI checkout. This library implements db.driver/Driver
- ;; and calls db.driver/register! from jdbc.duckdb, same as db.sqlite/db.pg do
- ;; from their adapter namespaces; release coordinates must pin an exact SPI
- ;; commit rather than retaining this development local/root.
- :deps {io.github.jolt-lang/db
-        {:local/root "/home/chuck/ai-src/worktrees/db-embedded-spi"}
+ ;; This library implements db.driver/Driver and calls db.driver/register!
+ ;; from jdbc.duckdb, as the other db adapters do from their namespaces.
+ :deps {io.github.casselc/db
+        {:git/url "https://github.com/casselc/db.git"
+         :git/sha "25f5cb08ac6f1d598e5621782a2318343710c61a"}
         com.github.seancorfield/honeysql
         {:git/url "https://github.com/seancorfield/honeysql.git"
          :git/sha "308d5a741825cb13ded6d4766041306a61181acb"}}

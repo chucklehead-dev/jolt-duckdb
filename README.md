@@ -5,6 +5,14 @@ Requiring `jdbc.duckdb` registers `duckdb:` without loading or downloading the
 native library. Run `jolt -M:setup-native` for the pinned DuckDB 1.5.5 release,
 or set `JOLT_DUCKDB_LIB`.
 
+Add the library to `deps.edn`, pinning the exact commit you intend to deploy:
+
+```clojure
+{io.github.chucklehead-dev/jolt-duckdb
+ {:git/url "https://github.com/chucklehead-dev/jolt-duckdb.git"
+  :git/sha "<release-commit-sha>"}}
+```
+
 ```clojure
 (require '[db.jdbc] '[jdbc.duckdb] '[jdbc.core :as jdbc])
 (with-open [conn (jdbc/connection "duckdb::memory:")]
@@ -64,3 +72,25 @@ inside `jdbc/atomic` with that same connection.
 
 DuckDB transactions are exposed as flat transactions; nested savepoints and
 generated keys are rejected by the shared capability layer.
+
+## Development
+
+Install the pinned native library and run the full driver suite:
+
+```sh
+jolt -M:setup-native
+jolt -M:test
+```
+
+The installer streams release archives through `curl`, verifies them with
+`sha256sum` on Linux or `shasum` on macOS (with `openssl` as a fallback), and
+extracts them with `unzip`; these standard platform tools must be available.
+
+The tests include deterministic unit/integration coverage and shrinking
+`jolt-hegel` properties. CI currently exercises Linux x86-64, one of the
+platforms supported by the pinned DuckDB archive.
+
+## License
+
+Copyright © 2026 contributors. Distributed under the Eclipse Public License
+2.0; see `LICENSE`.
