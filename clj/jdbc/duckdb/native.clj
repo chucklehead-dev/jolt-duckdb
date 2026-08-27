@@ -557,6 +557,8 @@
 ;; DUCKDB_TYPE values (duckdb.h); only the types this driver supports.
 (def ^:private TY-BOOLEAN 1) (def ^:private TY-TINYINT 2) (def ^:private TY-SMALLINT 3)
 (def ^:private TY-INTEGER 4) (def ^:private TY-BIGINT 5)
+(def ^:private TY-UTINYINT 6) (def ^:private TY-USMALLINT 7)
+(def ^:private TY-UINTEGER 8) (def ^:private TY-UBIGINT 9)
 (def ^:private TY-HUGEINT 16) (def ^:private TY-UHUGEINT 32)
 (def ^:private TY-FLOAT 10) (def ^:private TY-DOUBLE 11)
 (def ^:private TY-TIMESTAMP 12) (def ^:private TY-DATE 13)
@@ -572,6 +574,10 @@
 (defn- decode-smallint [ptr row] (ffi/read ptr :int16 (* row 2)))
 (defn- decode-integer [ptr row] (ffi/read ptr :int32 (* row 4)))
 (defn- decode-bigint [ptr row] (ffi/read ptr :int64 (* row 8)))
+(defn- decode-utinyint [ptr row] (ffi/read ptr :uint8 row))
+(defn- decode-usmallint [ptr row] (ffi/read ptr :uint16 (* row 2)))
+(defn- decode-uinteger [ptr row] (ffi/read ptr :uint32 (* row 4)))
+(defn- decode-ubigint [ptr row] (ffi/read ptr :uint64 (* row 8)))
 (def ^:private TWO-TO-64 18446744073709551616N)
 
 ;; DuckDB's official C ABI represents both 128-bit integer vectors as two
@@ -741,6 +747,10 @@
     3  decode-smallint
     4  decode-integer
     5  decode-bigint
+    6  decode-utinyint
+    7  decode-usmallint
+    8  decode-uinteger
+    9  decode-ubigint
     16 decode-hugeint
     32 decode-uhugeint
     10 decode-float

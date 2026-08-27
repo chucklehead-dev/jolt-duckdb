@@ -158,6 +158,30 @@
        (require! "duckdb/hugeint/signed-words" signed-value (:signed_value row))
        (require! "duckdb/hugeint/unsigned-words" unsigned-value (:unsigned_value row))))))
 
+(defn- unsigned-scalar-roundtrips! []
+  (run-property!
+   "duckdb/unsigned-scalar-roundtrips"
+   {:test-cases 32}
+   (fn [_]
+     (let [u8 (h/draw! (g/integer 0 255))
+           u16 (h/draw! (g/integer 0 65535))
+           u32 (h/draw! (g/integer 0 4294967295))
+           ;; g/integer spans every signed 64-bit word. Interpreting that word
+           ;; modulo 2^64 covers DuckDB's complete UBIGINT domain and shrinks
+           ;; naturally toward the signed/unsigned boundary.
+           u64 (mod (h/draw! (g/integer)) 18446744073709551616N)
+           row (with-open [conn (jdbc/connection "duckdb::memory:")]
+                 (jdbc/fetch-one
+                  conn
+                  (str "select " u8 "::UTINYINT u8, "
+                       u16 "::USMALLINT u16, "
+                       u32 "::UINTEGER u32, "
+                       u64 "::UBIGINT u64")))]
+       (require! "duckdb/unsigned/utinyint" u8 (:u8 row))
+       (require! "duckdb/unsigned/usmallint" u16 (:u16 row))
+       (require! "duckdb/unsigned/uinteger" u32 (:u32 row))
+       (require! "duckdb/unsigned/ubigint" u64 (:u64 row))))))
+
 (defn- multi-chunk-roundtrips! []
   (run-property!
    "duckdb/multi-chunk-roundtrips"
@@ -227,5 +251,6 @@
   (extended-temporal-uuid-roundtrips!)
   (decimal-boundary-roundtrips!)
   (hugeint-boundary-roundtrips!)
+  (unsigned-scalar-roundtrips!)
   (multi-chunk-roundtrips!)
   (lifecycle-swarm!))

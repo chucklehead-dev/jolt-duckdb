@@ -38,6 +38,22 @@
     (check "nil binding" 1 (jdbc/execute! conn ["insert into item values (?, ?, ?)" 2 nil (byte-array [])]))
     (check "scalar decoding" {:b true :i 42 :d 1.5 :s "hello" :n nil}
            (jdbc/fetch-one conn "select true b, 42::bigint i, 1.5::double d, 'hello' s, NULL::varchar n"))
+    (check "unsigned scalar boundaries decode exactly"
+           {:u8_min 0 :u8_max 255
+            :u16_min 0 :u16_max 65535
+            :u32_min 0 :u32_max 4294967295
+            :u64_min 0 :u64_signed_edge 9223372036854775807
+            :u64_above_signed 9223372036854775808N
+            :u64_max 18446744073709551615N}
+           (jdbc/fetch-one
+            conn
+            (str "select 0::UTINYINT u8_min, 255::UTINYINT u8_max, "
+                 "0::USMALLINT u16_min, 65535::USMALLINT u16_max, "
+                 "0::UINTEGER u32_min, 4294967295::UINTEGER u32_max, "
+                 "0::UBIGINT u64_min, "
+                 "9223372036854775807::UBIGINT u64_signed_edge, "
+                 "9223372036854775808::UBIGINT u64_above_signed, "
+                 "18446744073709551615::UBIGINT u64_max")))
     (check "SUM(BIGINT) decodes its HUGEINT result without a cast"
            18446744073709551614N
            (:total (jdbc/fetch-one
@@ -152,6 +168,9 @@
            (throws? #(jdbc/fetch-one
                       conn
                       ["select ? d" (java.time.LocalDate/of 999999999 12 31)])))
+    (check "automatic integer binding remains signed BIGINT-only"
+           true
+           (throws? #(jdbc/fetch-one conn ["select ? n" 9223372036854775808N])))
     (let [row (jdbc/fetch-one
                conn
                (str "select -12.34::decimal(4,2) d16, "
