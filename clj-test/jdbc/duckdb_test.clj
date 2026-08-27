@@ -3,6 +3,7 @@
             [honey.sql :as sql]
             [jdbc.core :as jdbc]
             [jdbc.duckdb]
+            [jdbc.duckdb.native]
             [jdbc.duckdb-property-test :as property]
             [jdbc.proto :as proto]))
 
@@ -12,6 +13,11 @@
       (do (swap! failures inc)
           (println "  FAIL" label "- expected" (pr-str expected) "got" (pr-str actual)))))
 (defn- throws? [f] (try (f) false (catch Throwable _ true)))
+
+(defn- private-native-var [symbol]
+  (or (ns-resolve 'jdbc.duckdb.native symbol)
+      (throw (ex-info (str "missing private DuckDB binding var: " symbol)
+                      {:symbol symbol}))))
 
 (defn -main [& _]
   (reset! failures 0)
@@ -77,6 +83,87 @@
            (alength (:payload (jdbc/fetch-one conn ["select payload from item where id = ?" 2]))))
     (check "basic HoneySQL" [{:id 1 :name "one"}]
            (jdbc/fetch conn (sql/format {:select [:id :name] :from [:item] :where [:= :id 1]})))
+    (check "HoneySQL quoted identifiers" [{:id 1 :name "one"}]
+           (jdbc/fetch conn
+                       (sql/format {:select [:id :name]
+                                    :from [:item]
+                                    :where [:= :id 1]}
+                                   {:quoted true})))
+    (check "HoneySQL nil predicate" [{:id 2 :name nil}]
+           (jdbc/fetch conn
+                       (sql/format {:select [:id :name]
+                                    :from [:item]
+                                    :where [:= :name nil]})))
+    (check "HoneySQL IN and parameter ordering" [{:id 1 :name "one"}]
+           (jdbc/fetch conn
+                       (sql/format {:select [:id :name]
+                                    :from [:item]
+                                    :where [:and
+                                            [:= :name "one"]
+                                            [:in :id [2 1]]]})))
+    (jdbc/execute! conn "create table sale (item_id bigint, amount bigint)")
+    (jdbc/execute! conn ["insert into sale values (?, ?), (?, ?), (?, ?)"
+                         1 7 1 5 2 100])
+    (check "HoneySQL CTE aggregate join" [{:id 1 :total 12}]
+           (jdbc/fetch
+            conn
+            (sql/format
+             {:with [[:totals {:select [:item-id
+                                        [[:cast [:sum :amount] :bigint] :total]]
+                                :from [:sale]
+                                :group-by [:item-id]}]]
+              :select [:i.id :t.total]
+              :from [[:item :i]]
+              :join [[:totals :t] [:= :i.id :t.item-id]]
+              :where [:= :i.id 1]})))
+    (let [rows (jdbc/fetch
+                conn
+                (str "select i::BIGINT i, "
+                     "case when i % 997 = 0 then NULL "
+                     "else 'row-' || i::VARCHAR end s "
+                     "from range(5000) t(i) order by i"))]
+      ;; DuckDB's standard vector holds 2,048 rows, so this result necessarily
+      ;; crosses several native data chunks.
+      (check "multi-chunk result row count" 5000 (count rows))
+      (check "multi-chunk first row" {:i 0 :s nil} (first rows))
+      (check "multi-chunk boundary row" {:i 2048 :s "row-2048"} (nth rows 2048))
+      (check "multi-chunk last row" {:i 4999 :s "row-4999"} (last rows)))
+    (let [decode-var (private-native-var 'decode-varchar)
+          destroy-chunk-var (private-native-var 'destroy-data-chunk!)
+          destroy-result-var (private-native-var 'duckdb-destroy-result)
+          original-decode @decode-var
+          original-destroy-chunk @destroy-chunk-var
+          original-destroy-result @destroy-result-var
+          decoded (atom 0)
+          destroyed-chunks (atom 0)
+          destroyed-results (atom 0)
+          failed?
+          (with-redefs-fn
+            {decode-var
+             (fn [ptr row]
+               (let [n (swap! decoded inc)]
+                 (when (= n 2050)
+                   (throw (ex-info "injected mid-decode failure" {:decoded n})))
+                 (original-decode ptr row)))
+             destroy-chunk-var
+             (fn [chunk]
+               (swap! destroyed-chunks inc)
+               (original-destroy-chunk chunk))
+             destroy-result-var
+             (fn [result]
+               (swap! destroyed-results inc)
+               (original-destroy-result result))}
+            #(throws?
+              (fn []
+                (jdbc/fetch
+                 conn
+                 "select i::VARCHAR s from range(5000) t(i) order by i"))))]
+      (check "mid-decode failure is observed" true failed?)
+      (check "mid-decode failure reaches the second chunk" 2050 @decoded)
+      (check "mid-decode cleanup destroys both fetched chunks" 2 @destroyed-chunks)
+      (check "mid-decode cleanup destroys the result" 1 @destroyed-results)
+      (check "connection remains usable after mid-decode cleanup" 1
+             (:n (jdbc/fetch-one conn "select 1 n"))))
     (jdbc/atomic conn (jdbc/execute! conn ["insert into item values (?, ?, ?)" 3 "tx" nil]))
     (check "flat transaction commits" 1
            (:n (jdbc/fetch-one conn "select count() n from item where id=3")))

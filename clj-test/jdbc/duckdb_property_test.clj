@@ -96,6 +96,30 @@
                  (jdbc/fetch-one conn ["select ? n" decimal]))]
        (require! "duckdb/decimal/boundary-exact" decimal (:n row))))))
 
+(defn- multi-chunk-roundtrips! []
+  (run-property!
+   "duckdb/multi-chunk-roundtrips"
+   {:test-cases 8}
+   (fn [_]
+     ;; DuckDB's standard vector size is 2,048. Every generated result crosses
+     ;; at least one native chunk boundary while varying the final partial
+     ;; chunk and the validity masks decoded on either side of that boundary.
+     (let [row-count (h/draw! (g/integer 2049 7000))
+           null-every (h/draw! (g/integer 2 257))
+           rows (with-open [conn (jdbc/connection "duckdb::memory:")]
+                  (jdbc/fetch
+                   conn
+                   (str "select i::BIGINT i, "
+                        "case when i % " null-every " = 0 then NULL "
+                        "else 'row-' || i::VARCHAR end s "
+                        "from range(" row-count ") t(i) order by i")))]
+       (require! "duckdb/multi-chunk/count" row-count (count rows))
+       (doseq [[i row] (map-indexed vector rows)]
+         (require! "duckdb/multi-chunk/index" i (:i row))
+         (require! "duckdb/multi-chunk/value"
+                   (when-not (zero? (rem i null-every)) (str "row-" i))
+                   (:s row)))))))
+
 (defn- lifecycle-swarm! []
   (run-property!
    "duckdb/lifecycle-swarm"
@@ -139,4 +163,5 @@
   (scalar-roundtrips!)
   (temporal-decimal-roundtrips!)
   (decimal-boundary-roundtrips!)
+  (multi-chunk-roundtrips!)
   (lifecycle-swarm!))
