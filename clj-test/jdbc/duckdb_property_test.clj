@@ -71,14 +71,30 @@
            timestamp (java.time.LocalDateTime/ofEpochSecond
                       epoch-second (* micros 1000) java.time.ZoneOffset/UTC)
            decimal (java.math.BigDecimal/valueOf unscaled scale)
-           timestamp-sql (str/replace (str timestamp) "T" " ")
-           query (str "select date '" date "' d, timestamp '" timestamp-sql
-                      "' ts, " decimal "::decimal(18," scale ") n")
            row (with-open [conn (jdbc/connection "duckdb::memory:")]
-                 (jdbc/fetch-one conn query))]
+                 (jdbc/fetch-one conn ["select ? d, ? ts, ? n"
+                                       date timestamp decimal]))]
        (require! "duckdb/temporal/date" date (:d row))
        (require! "duckdb/temporal/timestamp" timestamp (:ts row))
        (require! "duckdb/decimal/exact" decimal (:n row))))))
+
+(defn- decimal-boundary-roundtrips! []
+  (run-property!
+   "duckdb/decimal-boundary-roundtrips"
+   {:test-cases 24}
+   (fn [_]
+     (let [scale (h/draw! (g/integer 0 38))
+           digit-count (h/draw! (g/integer 1 38))
+           leading (h/draw! (g/integer 1 9))
+           tail (h/draw! (g/string {:size (dec digit-count)
+                                    :alphabet "0123456789"}))
+           sign (if (h/draw! (g/boolean)) "-" "")
+           decimal (bigdec (str sign leading tail
+                                (when (pos? scale) "e-" )
+                                (when (pos? scale) scale)))
+           row (with-open [conn (jdbc/connection "duckdb::memory:")]
+                 (jdbc/fetch-one conn ["select ? n" decimal]))]
+       (require! "duckdb/decimal/boundary-exact" decimal (:n row))))))
 
 (defn- lifecycle-swarm! []
   (run-property!
@@ -122,4 +138,5 @@
   (println "DuckDB Hegel properties")
   (scalar-roundtrips!)
   (temporal-decimal-roundtrips!)
+  (decimal-boundary-roundtrips!)
   (lifecycle-swarm!))

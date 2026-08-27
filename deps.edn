@@ -1,9 +1,9 @@
 {:paths ["clj"]
 
- ;; The frozen db.driver SPI (db commit 0ccf479, "feat(db): add extensible
- ;; native driver SPI"). Read-only: this library implements db.driver/Driver
+ ;; Local db.driver SPI checkout. This library implements db.driver/Driver
  ;; and calls db.driver/register! from jdbc.duckdb, same as db.sqlite/db.pg do
- ;; from db.builtin.
+ ;; from their adapter namespaces; release coordinates must pin an exact SPI
+ ;; commit rather than retaining this development local/root.
  :deps {io.github.jolt-lang/db
         {:local/root "/home/chuck/ai-src/worktrees/db-embedded-spi"}
         com.github.seancorfield/honeysql

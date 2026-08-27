@@ -26,6 +26,22 @@
   java.math.BigDecimal
   (from-sql-type [this _conn _metadata _index] this))
 
+;; Modeled Jolt classes do not currently inherit clojure.jdbc's Object
+;; protocol fallback. Preserve these values through the JDBC shim so the
+;; driver-specific native binder below can encode them without lossy coercion.
+(extend-protocol proto/ISQLType
+  java.time.LocalDate
+  (as-sql-type [this _conn] this)
+  (set-stmt-parameter! [this _conn stmt index] (.setObject stmt index this))
+
+  java.time.LocalDateTime
+  (as-sql-type [this _conn] this)
+  (set-stmt-parameter! [this _conn stmt index] (.setObject stmt index this))
+
+  java.math.BigDecimal
+  (as-sql-type [this _conn] this)
+  (set-stmt-parameter! [this _conn stmt index] (.setObject stmt index this)))
+
 (def version "1.5.5")
 
 ;; Official DuckDB v1.5.5 release assets (github.com/duckdb/duckdb/releases),
@@ -105,6 +121,18 @@
                         [:error-message :pointer]
                         [:internal-data :pointer]]]))
 
+(def ^:private date-layout
+  (ffi/layout [:struct [[:days :int32]]]))
+
+(def ^:private timestamp-layout
+  (ffi/layout [:struct [[:micros :int64]]]))
+
+(def ^:private decimal-layout
+  (ffi/layout [:struct [[:width :uint8]
+                        [:scale :uint8]
+                        [:value [:struct [[:lower :uint64]
+                                          [:upper :int64]]]]]]))
+
 (ffi/defcfn duckdb-create-config "duckdb_create_config" [:pointer] :int)
 (ffi/defcfn duckdb-set-config "duckdb_set_config" [:pointer :string :string] :int)
 (ffi/defcfn duckdb-destroy-config "duckdb_destroy_config" [:pointer] :void)
@@ -127,6 +155,22 @@
 (ffi/defcfn duckdb-bind-boolean "duckdb_bind_boolean" [:pointer :uint64 :uint8] :int)
 (ffi/defcfn duckdb-bind-int64 "duckdb_bind_int64" [:pointer :uint64 :int64] :int)
 (ffi/defcfn duckdb-bind-double "duckdb_bind_double" [:pointer :uint64 :double] :int)
+(ffi/defcfn duckdb-bind-date
+  "duckdb_bind_date"
+  [:pointer :uint64 [:by-value [:struct [[:days :int32]]]]]
+  :int)
+(ffi/defcfn duckdb-bind-timestamp
+  "duckdb_bind_timestamp"
+  [:pointer :uint64 [:by-value [:struct [[:micros :int64]]]]]
+  :int)
+(ffi/defcfn duckdb-bind-decimal
+  "duckdb_bind_decimal"
+  [:pointer :uint64
+   [:by-value [:struct [[:width :uint8]
+                        [:scale :uint8]
+                        [:value [:struct [[:lower :uint64]
+                                          [:upper :int64]]]]]]]]
+  :int)
 (ffi/defcfn duckdb-bind-varchar "duckdb_bind_varchar" [:pointer :uint64 :string] :int)
 (ffi/defcfn duckdb-bind-blob "duckdb_bind_blob" [:pointer :uint64 :pointer :uint64] :int)
 
@@ -300,6 +344,70 @@
           (duckdb-bind-blob stmt i ptr n)
           (finally (ffi/free ptr)))))))
 
+(defn- decimal-parts [v]
+  ;; Current Jolt models BigDecimal as an exact value but does not yet expose
+  ;; scale()/unscaledValue(). Its canonical string is sufficient to recover
+  ;; both, including scientific notation and preserved trailing zeroes.
+  (let [[_ sign integer fraction exponent]
+        (re-matches #"([+-]?)([0-9]+)(?:\.([0-9]+))?(?:[eE]([+-]?[0-9]+))?"
+                    (str v))]
+    (when-not integer
+      (throw (sql-ex "invalid BigDecimal representation" {:value (str v)})))
+    (let [fraction (or fraction "")
+          exponent (if exponent (parse-long exponent) 0)
+          raw-digits (str integer fraction)
+          initial-scale (- (count fraction) exponent)
+          [digits scale] (if (neg? initial-scale)
+                           [(str raw-digits
+                                 (apply str (repeat (- initial-scale) "0")))
+                            0]
+                           [raw-digits initial-scale])
+          significant (str/replace digits #"^0+(?=.)" "")
+          width (max 1 scale (count significant))
+          unscaled (*' (if (= sign "-") -1 1) (bigint digits))]
+      (when (or (> width 38) (> scale 38))
+        (throw (sql-ex "DuckDB DECIMAL bind exceeds maximum width 38"
+                       {:value (str v) :width width :scale scale})))
+      {:width width :scale scale :unscaled unscaled})))
+
+(defn- bind-decimal! [stmt i v]
+  (let [{:keys [width scale unscaled]} (decimal-parts v)
+        base 18446744073709551616N
+        lower (mod unscaled base)
+        upper (quot (- unscaled lower) base)]
+    (ffi/with-layout [decimal decimal-layout]
+      (ffi/write decimal :uint8 0 width)
+      (ffi/write decimal :uint8 1 scale)
+      (ffi/write decimal :uint64 8 lower)
+      (ffi/write decimal :int64 16 upper)
+      (duckdb-bind-decimal stmt i decimal))))
+
+(defn- bind-date! [stmt i v]
+  (let [days (.toEpochDay v)]
+    (when (or (< days -2147483648) (> days 2147483647))
+      (throw (sql-ex "DuckDB DATE bind is outside the int32 day range"
+                     {:index i :epoch-day days})))
+    (ffi/with-layout [date date-layout]
+      (ffi/write date :int32 0 days)
+      (duckdb-bind-date stmt i date))))
+
+(defn- bind-timestamp! [stmt i v]
+  (let [seconds (.toEpochSecond v java.time.ZoneOffset/UTC)
+        ;; DuckDB TIMESTAMP is microsecond precision. Reject rather than
+        ;; silently truncate a modeled LocalDateTime with finer precision.
+        nanos (.getNano v)]
+    (when-not (zero? (rem nanos 1000))
+      (throw (sql-ex "DuckDB TIMESTAMP bind requires microsecond precision"
+                     {:index i :nanoseconds nanos})))
+    (let [micros (+ (*' seconds 1000000) (quot nanos 1000))]
+      (when (or (< micros -9223372036854775808N)
+                (> micros 9223372036854775807N))
+        (throw (sql-ex "DuckDB TIMESTAMP bind is outside the int64 microsecond range"
+                       {:index i :value (str v)})))
+      (ffi/with-layout [timestamp timestamp-layout]
+        (ffi/write timestamp :int64 0 micros)
+        (duckdb-bind-timestamp stmt i timestamp)))))
+
 (defn- bind-params! [stmt params]
   (loop [i 1 ps (seq params)]
     (when ps
@@ -308,6 +416,9 @@
                  (nil? v)     (duckdb-bind-null stmt i)
                  (boolean? v) (duckdb-bind-boolean stmt i (if v 1 0))
                  (integer? v) (duckdb-bind-int64 stmt i (long v))
+                 (instance? java.time.LocalDate v) (bind-date! stmt i v)
+                 (instance? java.time.LocalDateTime v) (bind-timestamp! stmt i v)
+                 (decimal? v) (bind-decimal! stmt i v)
                  (number? v)  (duckdb-bind-double stmt i (double v))
                  (string? v)  (duckdb-bind-varchar stmt i v)
                  (bytes? v)   (bind-blob! stmt i v)

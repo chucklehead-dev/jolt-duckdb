@@ -15,5 +15,9 @@ SQL vectors produced by HoneySQL work unchanged. The initial decoder supports
 booleans, signed integers through BIGINT, FLOAT/DOUBLE, exact DECIMAL values,
 DATE as `java.time.LocalDate`, TIMESTAMP as `java.time.LocalDateTime`, VARCHAR,
 BLOB, and NULL.
+The same `LocalDate`, microsecond-aligned `LocalDateTime`, and `BigDecimal`
+values can be used as prepared-statement parameters. DuckDB DECIMAL parameters
+retain exact scale and precision through width 38; finer-than-microsecond
+timestamps and wider decimals are rejected instead of being rounded silently.
 DuckDB transactions are exposed as flat transactions; nested savepoints and
 generated keys are rejected by the shared capability layer.

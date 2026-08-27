@@ -33,6 +33,30 @@
       (check "TIMESTAMP decoding uses LocalDateTime" java.time.LocalDateTime (class (:ts row)))
       (check "TIMESTAMP decoding preserves negative subsecond values"
              "1969-12-31T23:59:59.999999" (str (:ts row))))
+    (let [date (java.time.LocalDate/ofEpochDay -1)
+          timestamp (java.time.LocalDateTime/ofEpochSecond
+                     -1 999999000 java.time.ZoneOffset/UTC)
+          decimal (java.math.BigDecimal/valueOf -1234567890123456789N 18)
+          row (jdbc/fetch-one conn ["select ? d, ? ts, ? n"
+                                    date timestamp decimal])]
+      (check "LocalDate parameter binding preserves negative epoch"
+             date (:d row))
+      (check "LocalDateTime parameter binding preserves negative epoch micros"
+             timestamp (:ts row))
+      (check "BigDecimal parameter binding preserves precision and scale"
+             decimal (:n row)))
+    (check "LocalDateTime binding rejects sub-microsecond precision"
+           true
+           (throws? #(jdbc/fetch-one
+                      conn
+                      ["select ? ts"
+                       (java.time.LocalDateTime/ofEpochSecond
+                        0 1 java.time.ZoneOffset/UTC)])))
+    (check "LocalDate binding rejects values outside DuckDB's day range"
+           true
+           (throws? #(jdbc/fetch-one
+                      conn
+                      ["select ? d" (java.time.LocalDate/of 999999999 12 31)])))
     (let [row (jdbc/fetch-one
                conn
                (str "select -12.34::decimal(4,2) d16, "
