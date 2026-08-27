@@ -12,7 +12,8 @@ or set `JOLT_DUCKDB_LIB`.
 ```
 
 SQL vectors produced by HoneySQL work unchanged. The initial decoder supports
-booleans, signed integers through BIGINT, FLOAT/DOUBLE, exact DECIMAL values,
+booleans, signed integers through HUGEINT, the complete unsigned UHUGEINT
+domain, FLOAT/DOUBLE, exact DECIMAL values,
 DATE as `java.time.LocalDate`, TIMESTAMP as `java.time.LocalDateTime`, VARCHAR,
 BLOB, and NULL.
 The same `LocalDate`, microsecond-aligned `LocalDateTime`, and `BigDecimal`

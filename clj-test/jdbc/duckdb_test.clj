@@ -13,6 +13,8 @@
       (do (swap! failures inc)
           (println "  FAIL" label "- expected" (pr-str expected) "got" (pr-str actual)))))
 (defn- throws? [f] (try (f) false (catch Throwable _ true)))
+(defn- thrown-data [f]
+  (try (f) nil (catch Throwable t (ex-data t))))
 
 (defn- private-native-var [symbol]
   (or (ns-resolve 'jdbc.duckdb.native symbol)
@@ -22,6 +24,11 @@
 (defn -main [& _]
   (reset! failures 0)
   (println "DuckDB driver conformance")
+  (check "unsupported result errors identify column and physical type"
+         {:column 3 :type 999}
+         (select-keys
+          (thrown-data #(@(private-native-var 'decoder-for) nil 3 999))
+          [:column :type]))
   (with-open [conn (jdbc/connection "duckdb::memory:")]
     (check "product metadata" "DuckDB"
            (.getDatabaseProductName (.getMetaData (proto/connection conn))))
@@ -31,6 +38,31 @@
     (check "nil binding" 1 (jdbc/execute! conn ["insert into item values (?, ?, ?)" 2 nil (byte-array [])]))
     (check "scalar decoding" {:b true :i 42 :d 1.5 :s "hello" :n nil}
            (jdbc/fetch-one conn "select true b, 42::bigint i, 1.5::double d, 'hello' s, NULL::varchar n"))
+    (check "SUM(BIGINT) decodes its HUGEINT result without a cast"
+           18446744073709551614N
+           (:total (jdbc/fetch-one
+                    conn
+                    (str "select sum(v) total from (values "
+                         "(9223372036854775807::BIGINT), "
+                         "(9223372036854775807::BIGINT)) t(v)"))))
+    (check "HUGEINT signed boundaries decode exactly"
+           {:minimum -170141183460469231731687303715884105728N
+            :negative -18446744073709551617N
+            :maximum 170141183460469231731687303715884105727N}
+           (jdbc/fetch-one
+            conn
+            (str "select cast('-170141183460469231731687303715884105728' as HUGEINT) minimum, "
+                 "cast('-18446744073709551617' as HUGEINT) negative, "
+                 "cast('170141183460469231731687303715884105727' as HUGEINT) maximum")))
+    (check "UHUGEINT unsigned boundaries decode exactly"
+           {:zero 0
+            :above_signed 170141183460469231731687303715884105728N
+            :maximum 340282366920938463463374607431768211455N}
+           (jdbc/fetch-one
+            conn
+            (str "select cast('0' as UHUGEINT) zero, "
+                 "cast('170141183460469231731687303715884105728' as UHUGEINT) above_signed, "
+                 "cast('340282366920938463463374607431768211455' as UHUGEINT) maximum")))
     (let [row (jdbc/fetch-one
                conn
                "select date '1969-12-31' d, timestamp '1969-12-31 23:59:59.999999' ts")]

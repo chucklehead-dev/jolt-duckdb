@@ -127,6 +127,14 @@
 (def ^:private timestamp-layout
   (ffi/layout [:struct [[:micros :int64]]]))
 
+(def ^:private hugeint-layout
+  (ffi/layout [:struct [[:lower :uint64]
+                        [:upper :int64]]]))
+
+(def ^:private uhugeint-layout
+  (ffi/layout [:struct [[:lower :uint64]
+                        [:upper :uint64]]]))
+
 (def ^:private decimal-layout
   (ffi/layout [:struct [[:width :uint8]
                         [:scale :uint8]
@@ -454,6 +462,7 @@
 ;; DUCKDB_TYPE values (duckdb.h); only the types this driver supports.
 (def ^:private TY-BOOLEAN 1) (def ^:private TY-TINYINT 2) (def ^:private TY-SMALLINT 3)
 (def ^:private TY-INTEGER 4) (def ^:private TY-BIGINT 5)
+(def ^:private TY-HUGEINT 16) (def ^:private TY-UHUGEINT 32)
 (def ^:private TY-FLOAT 10) (def ^:private TY-DOUBLE 11)
 (def ^:private TY-TIMESTAMP 12) (def ^:private TY-DATE 13)
 (def ^:private TY-VARCHAR 17) (def ^:private TY-BLOB 18)
@@ -464,6 +473,24 @@
 (defn- decode-smallint [ptr row] (ffi/read ptr :int16 (* row 2)))
 (defn- decode-integer [ptr row] (ffi/read ptr :int32 (* row 4)))
 (defn- decode-bigint [ptr row] (ffi/read ptr :int64 (* row 8)))
+(def ^:private TWO-TO-64 18446744073709551616N)
+
+;; DuckDB's official C ABI represents both 128-bit integer vectors as two
+;; little-endian 64-bit words. HUGEINT's upper word is signed while
+;; UHUGEINT's is unsigned; exact integer arithmetic preserves the complete
+;; signed/unsigned domains without routing through DuckDB's lossy double
+;; conversion helpers.
+(defn- decode-hugeint [ptr row]
+  (let [value-ptr (+ ptr (* row (ffi/layout-size hugeint-layout)))
+        lower (ffi/read-field value-ptr hugeint-layout :lower)
+        upper (ffi/read-field value-ptr hugeint-layout :upper)]
+    (+ (*' upper TWO-TO-64) lower)))
+
+(defn- decode-uhugeint [ptr row]
+  (let [value-ptr (+ ptr (* row (ffi/layout-size uhugeint-layout)))
+        lower (ffi/read-field value-ptr uhugeint-layout :lower)
+        upper (ffi/read-field value-ptr uhugeint-layout :upper)]
+    (+ (*' upper TWO-TO-64) lower)))
 (defn- decode-float [ptr row] (ffi/read ptr :float (* row 4)))
 (defn- decode-double [ptr row] (ffi/read ptr :double (* row 8)))
 (defn- decode-date [ptr row]
@@ -544,6 +571,8 @@
     3  decode-smallint
     4  decode-integer
     5  decode-bigint
+    16 decode-hugeint
+    32 decode-uhugeint
     10 decode-float
     11 decode-double
     12 decode-timestamp
@@ -551,7 +580,9 @@
     17 decode-varchar
     18 decode-blob
     19 (decimal-decoder result-ptr column)
-    (throw (sql-ex (str "unsupported DuckDB result column type: " type) {:type type}))))
+    (throw (sql-ex (str "unsupported DuckDB result column type " type
+                        " at column " column)
+                   {:type type :column column}))))
 
 ;; A validity word is an unsigned 64-bit mask, so it can carry the high bit
 ;; set and read back as a BigInt rather than a fixnum/long; bit-and/

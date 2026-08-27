@@ -96,6 +96,36 @@
                  (jdbc/fetch-one conn ["select ? n" decimal]))]
        (require! "duckdb/decimal/boundary-exact" decimal (:n row))))))
 
+(defn- hugeint-boundary-roundtrips! []
+  (run-property!
+   "duckdb/hugeint-boundary-roundtrips"
+   {:test-cases 24}
+   (fn [_]
+     (let [a (h/draw! (g/integer))
+           b (h/draw! (g/integer))
+           signed-upper (h/draw! (g/integer))
+           signed-lower (h/draw! (g/integer))
+           unsigned-upper (+ 9223372036854775808N
+                             (h/draw! (g/integer)))
+           unsigned-lower (+ 9223372036854775808N
+                             (h/draw! (g/integer)))
+           lower-modulus 18446744073709551616N
+           signed-value (+ (*' signed-upper lower-modulus)
+                           (mod signed-lower lower-modulus))
+           unsigned-value (+ (*' unsigned-upper lower-modulus)
+                             unsigned-lower)
+           row (with-open [conn (jdbc/connection "duckdb::memory:")]
+                 (jdbc/fetch-one
+                  conn
+                  [(str "select sum(v) total, "
+                        "cast('" signed-value "' as HUGEINT) signed_value, "
+                        "cast('" unsigned-value "' as UHUGEINT) unsigned_value "
+                        "from (values (?::BIGINT), (?::BIGINT)) t(v)")
+                   a b]))]
+       (require! "duckdb/hugeint/sum-bigint" (+' a b) (:total row))
+       (require! "duckdb/hugeint/signed-words" signed-value (:signed_value row))
+       (require! "duckdb/hugeint/unsigned-words" unsigned-value (:unsigned_value row))))))
+
 (defn- multi-chunk-roundtrips! []
   (run-property!
    "duckdb/multi-chunk-roundtrips"
@@ -163,5 +193,6 @@
   (scalar-roundtrips!)
   (temporal-decimal-roundtrips!)
   (decimal-boundary-roundtrips!)
+  (hugeint-boundary-roundtrips!)
   (multi-chunk-roundtrips!)
   (lifecycle-swarm!))
