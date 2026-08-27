@@ -214,12 +214,79 @@
   "duckdb_create_time_ns"
   [[:by-value [:struct [[:nanos :int64]]]]]
   :pointer)
+(ffi/defcfn duckdb-create-timestamp-s
+  "duckdb_create_timestamp_s"
+  [[:by-value [:struct [[:seconds :int64]]]]]
+  :pointer)
+(ffi/defcfn duckdb-create-timestamp-ms
+  "duckdb_create_timestamp_ms"
+  [[:by-value [:struct [[:millis :int64]]]]]
+  :pointer)
+(ffi/defcfn duckdb-create-timestamp-ns
+  "duckdb_create_timestamp_ns"
+  [[:by-value [:struct [[:nanos :int64]]]]]
+  :pointer)
+(ffi/defcfn duckdb-create-timestamp-tz
+  "duckdb_create_timestamp_tz"
+  [[:by-value [:struct [[:micros :int64]]]]]
+  :pointer)
+(ffi/defcfn duckdb-create-decimal
+  "duckdb_create_decimal"
+  [[:by-value [:struct [[:width :uint8]
+                        [:scale :uint8]
+                        [:value [:struct [[:lower :uint64]
+                                          [:upper :int64]]]]]]]]
+  :pointer)
 (ffi/defcfn duckdb-create-uuid
   "duckdb_create_uuid"
   [[:by-value [:struct [[:lower :uint64]
                         [:upper :uint64]]]]]
   :pointer)
 (ffi/defcfn duckdb-destroy-value "duckdb_destroy_value" [:pointer] :void)
+
+;; Row-wise Appender API (DuckDB 1.5.5). The appender itself is an owned
+;; pointer and duckdb_appender_destroy takes pointer-to-pointer ownership.
+(ffi/defcfn duckdb-appender-create
+  "duckdb_appender_create" [:pointer :string :string :pointer] :int)
+(ffi/defcfn duckdb-appender-add-column
+  "duckdb_appender_add_column" [:pointer :string] :int)
+(ffi/defcfn duckdb-appender-column-count
+  "duckdb_appender_column_count" [:pointer] :uint64)
+(ffi/defcfn duckdb-appender-column-type
+  "duckdb_appender_column_type" [:pointer :uint64] :pointer)
+(ffi/defcfn duckdb-get-type-id "duckdb_get_type_id" [:pointer] :int32)
+(ffi/defcfn duckdb-appender-error "duckdb_appender_error" [:pointer] :string)
+(ffi/defcfn duckdb-appender-clear "duckdb_appender_clear" [:pointer] :int)
+(ffi/defcfn duckdb-appender-close "duckdb_appender_close" [:pointer] :int :blocking)
+(ffi/defcfn duckdb-appender-destroy "duckdb_appender_destroy" [:pointer] :int :blocking)
+(ffi/defcfn duckdb-appender-end-row "duckdb_appender_end_row" [:pointer] :int)
+(ffi/defcfn duckdb-append-null "duckdb_append_null" [:pointer] :int)
+(ffi/defcfn duckdb-append-bool "duckdb_append_bool" [:pointer :uint8] :int)
+(ffi/defcfn duckdb-append-int8 "duckdb_append_int8" [:pointer :int8] :int)
+(ffi/defcfn duckdb-append-int16 "duckdb_append_int16" [:pointer :int16] :int)
+(ffi/defcfn duckdb-append-int32 "duckdb_append_int32" [:pointer :int32] :int)
+(ffi/defcfn duckdb-append-int64 "duckdb_append_int64" [:pointer :int64] :int)
+(ffi/defcfn duckdb-append-hugeint
+  "duckdb_append_hugeint"
+  [:pointer [:by-value [:struct [[:lower :uint64] [:upper :int64]]]]] :int)
+(ffi/defcfn duckdb-append-uint8 "duckdb_append_uint8" [:pointer :uint8] :int)
+(ffi/defcfn duckdb-append-uint16 "duckdb_append_uint16" [:pointer :uint16] :int)
+(ffi/defcfn duckdb-append-uint32 "duckdb_append_uint32" [:pointer :uint32] :int)
+(ffi/defcfn duckdb-append-uint64 "duckdb_append_uint64" [:pointer :uint64] :int)
+(ffi/defcfn duckdb-append-uhugeint
+  "duckdb_append_uhugeint"
+  [:pointer [:by-value [:struct [[:lower :uint64] [:upper :uint64]]]]] :int)
+(ffi/defcfn duckdb-append-double "duckdb_append_double" [:pointer :double] :int)
+(ffi/defcfn duckdb-append-date
+  "duckdb_append_date" [:pointer [:by-value [:struct [[:days :int32]]]]] :int)
+(ffi/defcfn duckdb-append-time
+  "duckdb_append_time" [:pointer [:by-value [:struct [[:micros :int64]]]]] :int)
+(ffi/defcfn duckdb-append-timestamp
+  "duckdb_append_timestamp" [:pointer [:by-value [:struct [[:micros :int64]]]]] :int)
+(ffi/defcfn duckdb-append-varchar-length
+  "duckdb_append_varchar_length" [:pointer :pointer :uint64] :int)
+(ffi/defcfn duckdb-append-blob "duckdb_append_blob" [:pointer :pointer :uint64] :int)
+(ffi/defcfn duckdb-append-value "duckdb_append_value" [:pointer :pointer] :int)
 
 (ffi/defcfn duckdb-execute-prepared "duckdb_execute_prepared" [:pointer :pointer] :int :blocking)
 (ffi/defcfn duckdb-destroy-result "duckdb_destroy_result" [:pointer] :void :blocking)
@@ -228,6 +295,7 @@
 (ffi/defcfn duckdb-column-name "duckdb_column_name" [:pointer :uint64] :string)
 (ffi/defcfn duckdb-column-type "duckdb_column_type" [:pointer :uint64] :int32)
 (ffi/defcfn duckdb-column-logical-type "duckdb_column_logical_type" [:pointer :uint64] :pointer)
+(ffi/defcfn duckdb-decimal-width "duckdb_decimal_width" [:pointer] :uint8)
 (ffi/defcfn duckdb-decimal-scale "duckdb_decimal_scale" [:pointer] :uint8)
 (ffi/defcfn duckdb-decimal-internal-type "duckdb_decimal_internal_type" [:pointer] :int32)
 (ffi/defcfn duckdb-destroy-logical-type "duckdb_destroy_logical_type" [:pointer] :void)
@@ -391,7 +459,7 @@
           (duckdb-bind-blob stmt i ptr n)
           (finally (ffi/free ptr)))))))
 
-(defn- decimal-parts [v]
+(defn- raw-decimal-parts [v]
   ;; Current Jolt models BigDecimal as an exact value but does not yet expose
   ;; scale()/unscaledValue(). Its canonical string is sufficient to recover
   ;; both, including scientific notation and preserved trailing zeroes.
@@ -412,10 +480,14 @@
           significant (str/replace digits #"^0+(?=.)" "")
           width (max 1 scale (count significant))
           unscaled (*' (if (= sign "-") -1 1) (bigint digits))]
-      (when (or (> width 38) (> scale 38))
-        (throw (sql-ex "DuckDB DECIMAL bind exceeds maximum width 38"
-                       {:value (str v) :width width :scale scale})))
       {:width width :scale scale :unscaled unscaled})))
+
+(defn- decimal-parts [v]
+  (let [{:keys [width scale] :as parts} (raw-decimal-parts v)]
+    (when (or (> width 38) (> scale 38))
+      (throw (sql-ex "DuckDB DECIMAL bind exceeds maximum width 38"
+                     {:value (str v) :width width :scale scale})))
+    parts))
 
 (defn- bind-decimal! [stmt i v]
   (let [{:keys [width scale unscaled]} (decimal-parts v)
@@ -850,3 +922,379 @@
         (bind-params! stmt params)
         (execute-and-decode! stmt)
         (finally (destroy-prepare! stmt))))))
+
+;; --- high-throughput row appender -------------------------------------------
+
+(def ^:private identifier-pattern #"[A-Za-z_][A-Za-z0-9_]*")
+(def ^:private appender-supported-types
+  #{TY-BOOLEAN TY-TINYINT TY-SMALLINT TY-INTEGER TY-BIGINT
+    TY-UTINYINT TY-USMALLINT TY-UINTEGER TY-UBIGINT
+    TY-HUGEINT TY-UHUGEINT TY-DOUBLE TY-DATE TY-TIME TY-TIME-NS
+    TY-TIMESTAMP TY-TIMESTAMP-S TY-TIMESTAMP-MS TY-TIMESTAMP-NS
+    TY-TIMESTAMP-TZ TY-VARCHAR TY-BLOB TY-DECIMAL TY-UUID})
+
+(defn- identifier! [kind value]
+  (when-not (and (string? value) (re-matches identifier-pattern value))
+    (throw (sql-ex (str "invalid DuckDB " (name kind) " identifier")
+                   {:type ::invalid-identifier :kind kind :value value})))
+  value)
+
+(defn- appender-message [appender fallback]
+  (or (and (not (ffi/null? appender)) (duckdb-appender-error appender)) fallback))
+
+(defn- destroy-appender! [appender]
+  (when-not (ffi/null? appender)
+    (ffi/with-out [p :pointer]
+      (ffi/write p :pointer 0 appender)
+      ;; This is the sole ownership handoff. Callers never close/free the same
+      ;; pointer elsewhere; close only flushes and does not destroy.
+      (let [rc (duckdb-appender-destroy p)]
+        (when-not (= DUCKDB-SUCCESS rc)
+          (throw (sql-ex "duckdb_appender_destroy failed"
+                         {:type ::appender-destroy-failed :rc rc})))))))
+
+(defn- create-appender! [conn schema table]
+  (ffi/with-out [out :pointer]
+    (ffi/write out :pointer 0 ffi/null)
+    (let [rc (duckdb-appender-create conn schema table out)
+          appender (ffi/read out :pointer)]
+      (if (and (= DUCKDB-SUCCESS rc) (not (ffi/null? appender)))
+        appender
+        (let [message (appender-message appender "duckdb_appender_create failed")]
+          (destroy-appender! appender)
+          (throw (sql-ex message {:type ::appender-create-failed
+                                  :schema schema :table table :rc rc})))))))
+
+(defn- configure-appender-columns! [appender columns]
+  (doseq [column columns]
+    (let [rc (duckdb-appender-add-column appender column)]
+      (when-not (= DUCKDB-SUCCESS rc)
+        (throw (sql-ex (appender-message appender "duckdb_appender_add_column failed")
+                       {:type ::appender-column-failed :column column :rc rc})))))
+  (let [actual (duckdb-appender-column-count appender)]
+    (when-not (= (count columns) actual)
+      (throw (sql-ex "DuckDB appender column count does not match explicit order"
+                     {:type ::appender-column-count
+                      :expected (count columns) :actual actual}))))
+  (mapv
+   (fn [column]
+     (let [logical (duckdb-appender-column-type appender column)]
+       (when (ffi/null? logical)
+         (throw (sql-ex "duckdb_appender_column_type returned null"
+                        {:type ::appender-column-type :column column})))
+       (try
+         (let [type (duckdb-get-type-id logical)]
+           (when-not (contains? appender-supported-types type)
+             (throw (sql-ex "DuckDB appender target type is not supported losslessly"
+                            {:type ::unsupported-appender-type
+                             :column column :duckdb-type type})))
+           (cond-> {:type type}
+             (= type TY-DECIMAL)
+             (assoc :width (duckdb-decimal-width logical)
+                    :scale (duckdb-decimal-scale logical))))
+         (finally
+           (destroy-logical-type! logical)))))
+   (range (count columns))))
+
+(defn- range! [value minimum maximum type row column]
+  (when-not (and (integer? value) (<= minimum value maximum))
+    (throw (sql-ex "DuckDB appender integer value is outside its target column range"
+                   {:type ::appender-value-range :duckdb-type type
+                    :row row :column column :value value
+                    :minimum minimum :maximum maximum})))
+  value)
+
+(defn- integer-words [value unsigned?]
+  (let [lower (mod value TWO-TO-64)
+        upper (quot (- value lower) TWO-TO-64)]
+    {:lower lower :upper (if unsigned? (mod upper TWO-TO-64) upper)}))
+
+(defn- append-huge! [appender value unsigned?]
+  (let [{:keys [lower upper]} (integer-words value unsigned?)
+        layout (if unsigned? uhugeint-layout hugeint-layout)]
+    (ffi/with-layout [p layout]
+      (ffi/write-field p layout :lower lower)
+      (ffi/write-field p layout :upper upper)
+      (if unsigned?
+        (duckdb-append-uhugeint appender p)
+        (duckdb-append-hugeint appender p)))))
+
+(defn- append-owned-value! [appender value]
+  (when (ffi/null? value)
+    (throw (sql-ex "DuckDB appender value construction failed"
+                   {:type ::appender-value-construction})))
+  (try
+    (duckdb-append-value appender value)
+    (finally
+      (destroy-value! value))))
+
+(defn- power-of-ten [n]
+  (loop [n n value 1]
+    (if (zero? n) value (recur (dec n) (*' value 10)))))
+
+(defn- decimal-for-target! [value width scale row column]
+  (let [{source-scale :scale source-unscaled :unscaled} (raw-decimal-parts value)
+        delta (- scale source-scale)
+        target-unscaled
+        (if (neg? delta)
+          (let [divisor (power-of-ten (- delta))]
+            (when-not (zero? (rem source-unscaled divisor))
+              (throw (sql-ex "BigDecimal requires rounding for DuckDB DECIMAL target"
+                             {:type ::appender-precision :row row :column column
+                              :width width :scale scale :value (str value)})))
+            (quot source-unscaled divisor))
+          (*' source-unscaled (power-of-ten delta)))
+        digits (count (str (if (neg? target-unscaled)
+                             (- target-unscaled) target-unscaled)))]
+    (when (> digits width)
+      (throw (sql-ex "BigDecimal exceeds DuckDB DECIMAL target width"
+                     {:type ::appender-precision :row row :column column
+                      :width width :scale scale :value (str value)})))
+    target-unscaled))
+
+(defn- create-decimal-value [value width scale row column]
+  (let [unscaled (decimal-for-target! value width scale row column)
+        {:keys [lower upper]} (integer-words unscaled false)]
+    (ffi/with-layout [decimal decimal-layout]
+      (ffi/write decimal :uint8 0 width)
+      (ffi/write decimal :uint8 1 scale)
+      (ffi/write decimal :uint64 8 lower)
+      (ffi/write decimal :int64 16 upper)
+      (duckdb-create-decimal decimal))))
+
+(defn- timestamp-units! [value type row column]
+  (when-not (instance? java.time.LocalDateTime value)
+    (throw (sql-ex "DuckDB timestamp appender column requires LocalDateTime"
+                   {:type ::appender-value-type :duckdb-type type
+                    :row row :column column :value-class (str (class value))})))
+  (let [seconds (.toEpochSecond value java.time.ZoneOffset/UTC)
+        nanos (.getNano value)
+        [units divisor]
+        (case type
+          20 [seconds 1000000000]
+          21 [(+' (*' seconds 1000) (quot nanos 1000000)) 1000000]
+          22 [(+' (*' seconds 1000000000) nanos) 1]
+          ;; ordinary TIMESTAMP is microsecond precision
+          [(+' (*' seconds 1000000) (quot nanos 1000)) 1000])]
+    (when-not (zero? (rem nanos divisor))
+      (throw (sql-ex "LocalDateTime precision exceeds DuckDB target column precision"
+                     {:type ::appender-precision :duckdb-type type
+                      :row row :column column :nanoseconds nanos})))
+    (when (or (<= units MIN-I64) (>= units MAX-I64))
+      (throw (sql-ex "LocalDateTime is outside DuckDB's finite timestamp range"
+                     {:type ::appender-value-range :duckdb-type type
+                      :row row :column column :value (str value)})))
+    units))
+
+(defn- append-created-timestamp! [appender type units]
+  (ffi/with-layout [p timestamp-layout]
+    (ffi/write p :int64 0 units)
+    (append-owned-value!
+     appender
+     (case type
+       20 (duckdb-create-timestamp-s p)
+       21 (duckdb-create-timestamp-ms p)
+       22 (duckdb-create-timestamp-ns p)))))
+
+(defn- append-cell! [appender {:keys [type width scale]} value row column]
+  (if (nil? value)
+    (duckdb-append-null appender)
+    (case type
+      1 (if (boolean? value)
+          (duckdb-append-bool appender (if value 1 0))
+          (throw (sql-ex "BOOLEAN appender column requires boolean"
+                         {:type ::appender-value-type :row row :column column})))
+      2 (duckdb-append-int8 appender (range! value -128 127 type row column))
+      3 (duckdb-append-int16 appender (range! value -32768 32767 type row column))
+      4 (duckdb-append-int32 appender (range! value -2147483648 2147483647 type row column))
+      5 (duckdb-append-int64 appender (range! value MIN-I64 MAX-I64 type row column))
+      6 (duckdb-append-uint8 appender (range! value 0 255 type row column))
+      7 (duckdb-append-uint16 appender (range! value 0 65535 type row column))
+      8 (duckdb-append-uint32 appender (range! value 0 4294967295 type row column))
+      9 (duckdb-append-uint64 appender
+                              (range! value 0 18446744073709551615N type row column))
+      16 (do (range! value -170141183460469231731687303715884105728N
+                     170141183460469231731687303715884105727N type row column)
+             (append-huge! appender value false))
+      32 (do (range! value 0 340282366920938463463374607431768211455N
+                     type row column)
+             (append-huge! appender value true))
+      11 (if (float? value)
+           (duckdb-append-double appender (double value))
+           (throw (sql-ex "DOUBLE appender column requires a floating-point value"
+                          {:type ::appender-value-type :row row :column column})))
+      13 (if (instance? java.time.LocalDate value)
+           (let [days (.toEpochDay value)]
+             (range! days -2147483648 2147483647 type row column)
+             (ffi/with-layout [p date-layout]
+               (ffi/write-field p date-layout :days days)
+               (duckdb-append-date appender p)))
+           (throw (sql-ex "DATE appender column requires LocalDate"
+                          {:type ::appender-value-type :row row :column column})))
+      14 (if (instance? java.time.LocalTime value)
+           (let [nanos (.toNanoOfDay value)]
+             (when-not (zero? (rem nanos 1000))
+               (throw (sql-ex "TIME appender column requires microsecond precision"
+                              {:type ::appender-precision :row row :column column})))
+             (ffi/with-layout [p timestamp-layout]
+               (ffi/write p :int64 0 (quot nanos 1000))
+               (duckdb-append-time appender p)))
+           (throw (sql-ex "TIME appender column requires LocalTime"
+                          {:type ::appender-value-type :row row :column column})))
+      39 (if (instance? java.time.LocalTime value)
+           (ffi/with-layout [p time-ns-layout]
+             (ffi/write-field p time-ns-layout :nanos (.toNanoOfDay value))
+             (append-owned-value! appender (duckdb-create-time-ns p)))
+           (throw (sql-ex "TIME_NS appender column requires LocalTime"
+                          {:type ::appender-value-type :row row :column column})))
+      12 (let [micros (timestamp-units! value type row column)]
+           (ffi/with-layout [p timestamp-layout]
+             (ffi/write-field p timestamp-layout :micros micros)
+             (duckdb-append-timestamp appender p)))
+      20 (append-created-timestamp! appender type
+                                    (timestamp-units! value type row column))
+      21 (append-created-timestamp! appender type
+                                    (timestamp-units! value type row column))
+      22 (append-created-timestamp! appender type
+                                    (timestamp-units! value type row column))
+      31 (if (instance? java.time.Instant value)
+           (let [nanos (.getNano value)]
+             (when-not (zero? (rem nanos 1000))
+               (throw (sql-ex "TIMESTAMP_TZ appender column requires microsecond precision"
+                              {:type ::appender-precision :row row :column column})))
+             (let [micros (+' (*' (.getEpochSecond value) 1000000) (quot nanos 1000))]
+               (when (or (<= micros MIN-I64) (>= micros MAX-I64))
+                 (throw (sql-ex "Instant is outside DuckDB's finite TIMESTAMP_TZ range"
+                                {:type ::appender-value-range :row row :column column})))
+               (ffi/with-layout [p timestamp-layout]
+                 (ffi/write-field p timestamp-layout :micros micros)
+                 (append-owned-value! appender (duckdb-create-timestamp-tz p)))))
+           (throw (sql-ex "TIMESTAMP_TZ appender column requires Instant"
+                          {:type ::appender-value-type :row row :column column})))
+      17 (if (string? value)
+           (let [bytes (.getBytes value "UTF-8")
+                 length (alength bytes)
+                 pointer (ffi/alloc (max 1 length))]
+             (try
+               (when (pos? length) (ffi/write-array pointer bytes))
+               (duckdb-append-varchar-length appender pointer length)
+               (finally (ffi/free pointer))))
+           (throw (sql-ex "VARCHAR appender column requires string"
+                          {:type ::appender-value-type :row row :column column})))
+      18 (if (bytes? value)
+           (let [n (alength value)]
+             (if (zero? n)
+               (duckdb-append-blob appender ffi/null 0)
+               (let [p (ffi/alloc n)]
+                 (try
+                   (ffi/write-array p value)
+                   (duckdb-append-blob appender p n)
+                   (finally (ffi/free p))))))
+           (throw (sql-ex "BLOB appender column requires byte array"
+                          {:type ::appender-value-type :row row :column column})))
+      19 (if (decimal? value)
+           (append-owned-value!
+            appender (create-decimal-value value width scale row column))
+           (throw (sql-ex "DECIMAL appender column requires BigDecimal"
+                          {:type ::appender-value-type :row row :column column})))
+      27 (if (instance? java.util.UUID value)
+           (ffi/with-layout [p uhugeint-layout]
+             (ffi/write-field p uhugeint-layout :lower
+                              (unsigned-word (.getLeastSignificantBits value)))
+             (ffi/write-field p uhugeint-layout :upper
+                              (unsigned-word (.getMostSignificantBits value)))
+             (append-owned-value! appender (duckdb-create-uuid p)))
+           (throw (sql-ex "UUID appender column requires java.util.UUID"
+                          {:type ::appender-value-type :row row :column column}))))))
+
+(defn append-rows!
+  "Append bounded positional row vectors to an existing owned DuckDB handle.
+
+  Required opts: `:table` and non-empty vector `:columns`. Optional `:schema`
+  defaults to `main`; `:max-rows` defaults to 10000. Identifiers use the strict
+  portable `[A-Za-z_][A-Za-z0-9_]*` subset. Returns the appended row count.
+
+  This operation owns no transaction. A mid-operation engine flush can make
+  earlier complete rows visible even if a later row fails; callers needing
+  all-or-nothing behavior must start a transaction on this same handle first."
+  [handle {:keys [schema table columns max-rows]
+           :or {schema "main" max-rows 10000}}
+   rows]
+  (when-not (instance? DuckdbHandle handle)
+    (throw (sql-ex "append-rows! requires an owned DuckdbHandle"
+                   {:type ::invalid-appender-handle})))
+  (identifier! :schema schema)
+  (identifier! :table table)
+  (when-not (and (vector? columns) (seq columns))
+    (throw (sql-ex "append-rows! requires a non-empty :columns vector"
+                   {:type ::invalid-appender-columns})))
+  (doseq [column columns] (identifier! :column column))
+  (when-not (= (count columns) (count (distinct columns)))
+    (throw (sql-ex "append-rows! column identifiers must be unique"
+                   {:type ::invalid-appender-columns :columns columns})))
+  (when-not (and (integer? max-rows) (pos? max-rows))
+    (throw (sql-ex "append-rows! :max-rows must be positive"
+                   {:type ::invalid-appender-limit :max-rows max-rows})))
+  (when-not (or (nil? rows) (sequential? rows))
+    (throw (sql-ex "append-rows! rows must be a sequential collection"
+                   {:type ::invalid-appender-rows})))
+  (locking (:lock handle)
+    (let [conn (live-conn! handle)
+          appender (create-appender! conn schema table)]
+      (try
+        (let [types (configure-appender-columns! appender columns)
+              appended
+              (try
+                (loop [index 0 xs (seq rows)]
+                  (cond
+                    (nil? xs) index
+                    (>= index max-rows)
+                    (throw (sql-ex "append-rows! row limit exceeded"
+                                   {:type ::appender-row-limit
+                                    :max-rows max-rows :row index}))
+                    :else
+                    (let [row (first xs)]
+                      (when-not (vector? row)
+                        (throw (sql-ex "append-rows! rows must be vectors"
+                                       {:type ::invalid-appender-row :row index})))
+                      (when-not (= (count columns) (count row))
+                        (throw (sql-ex "append-rows! row width does not match :columns"
+                                       {:type ::appender-row-width :row index
+                                        :expected (count columns)
+                                        :actual (count row)})))
+                      (doseq [column (range (count columns))]
+                        (let [rc (append-cell! appender (nth types column)
+                                               (nth row column) index column)]
+                          (when-not (= DUCKDB-SUCCESS rc)
+                            (throw (sql-ex
+                                    (appender-message appender "duckdb_append failed")
+                                    {:type ::appender-value-failed :row index
+                                     :column column :rc rc})))))
+                      (let [rc (duckdb-appender-end-row appender)]
+                        (when-not (= DUCKDB-SUCCESS rc)
+                          (throw (sql-ex
+                                  (appender-message appender "duckdb_appender_end_row failed")
+                                  {:type ::appender-row-failed :row index :rc rc}))))
+                      (recur (inc index) (next xs)))))
+                (catch Throwable t
+                  ;; Discard buffered rows and any partial current row before
+                  ;; the one and only destroy. Already engine-flushed chunks
+                  ;; are outside this function's transaction ownership.
+                  (let [clear-rc (try (duckdb-appender-clear appender)
+                                      (catch Throwable cleanup
+                                        (throw (sql-ex "duckdb_appender_clear threw during failure cleanup"
+                                                       {:type ::appender-clear-failed
+                                                        :primary-message (ex-message t)
+                                                        :cleanup-message (ex-message cleanup)}))))]
+                    (when-not (= DUCKDB-SUCCESS clear-rc)
+                      (throw (sql-ex "duckdb_appender_clear failed during failure cleanup"
+                                     {:type ::appender-clear-failed :rc clear-rc
+                                      :primary-message (ex-message t)})))
+                    (throw t))))
+              close-rc (duckdb-appender-close appender)]
+          (when-not (= DUCKDB-SUCCESS close-rc)
+            (throw (sql-ex (appender-message appender "duckdb_appender_close failed")
+                           {:type ::appender-close-failed :rc close-rc})))
+          appended)
+        (finally
+          (destroy-appender! appender))))))

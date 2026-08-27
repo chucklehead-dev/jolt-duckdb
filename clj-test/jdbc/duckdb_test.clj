@@ -1,9 +1,10 @@
 (ns jdbc.duckdb-test
   (:require [db.jdbc]
+            [db.jdbc-shim :as shim]
             [honey.sql :as sql]
             [jdbc.core :as jdbc]
             [jdbc.duckdb]
-            [jdbc.duckdb.native]
+            [jdbc.duckdb.native :as native]
             [jdbc.duckdb-property-test :as property]
             [jdbc.proto :as proto]))
 
@@ -279,10 +280,284 @@
            (throws? #(jdbc/atomic conn (jdbc/atomic conn nil))))
     (check "generated keys reject before SQL" true
            (throws? #(jdbc/insert! conn :item {:id 4 :name "four"} {:returning true}))))
+  (let [conn (jdbc/connection "duckdb::memory:")
+        handle (:handle (shim/driver-context (proto/connection conn) :duckdb))]
+    (try
+      (native/query-raw
+       handle
+       (str "create table appended ("
+            "ignored varchar default 'defaulted', id bigint, name varchar, "
+            "u ubigint, flag boolean, d date, tm time_ns, ts timestamp_ns, "
+            "tz timestamptz, uid uuid, amount decimal(20,4), payload blob)") [])
+      (let [date (java.time.LocalDate/of 2024 1 2)
+            time (java.time.LocalTime/of 12 34 56 123456789)
+            timestamp (java.time.LocalDateTime/ofEpochSecond
+                       -1 999999999 java.time.ZoneOffset/UTC)
+            instant (java.time.Instant/parse "2024-01-02T03:04:05.123456Z")
+            uuid (java.util.UUID/fromString "00112233-4455-6677-8899-aabbccddeeff")
+            decimal (java.math.BigDecimal/valueOf 1234567890123456N 4)
+            rows [["one\u0000lambda-λ" 1 18446744073709551615N true date time timestamp
+                   instant uuid decimal (byte-array [0 -1 2])]
+                  [nil 2 0 false nil nil nil nil nil nil (byte-array [])]]
+            appended (jdbc.duckdb/append-rows!
+                      conn
+                      {:table "appended"
+                       :columns ["name" "id" "u" "flag" "d" "tm" "ts"
+                                 "tz" "uid" "amount" "payload"]}
+                      rows)
+            result (native/query-raw
+                    handle
+                    (str "select ignored, id, name, u, flag, d, tm, ts, tz, uid, "
+                         "amount, payload from appended order by id") [])]
+        (check "Appender returns the exact appended row count" 2 appended)
+        (check "Appender honors explicit column order and scalar exactness"
+               [["defaulted" 1 "one\u0000lambda-λ" 18446744073709551615N true date time
+                 timestamp instant uuid decimal [0 -1 2]]
+                ["defaulted" 2 nil 0 false nil nil nil nil nil nil []]]
+               (mapv (fn [row] (update row 11 vec)) (:rows result))))
+      (native/query-raw
+       handle
+       (str "create table appender_types ("
+            "ts timestamp, ts_s timestamp_s, ts_ms timestamp_ms, tm time, "
+            "huge hugeint, uhuge uhugeint, score double)") [])
+      (let [ts (java.time.LocalDateTime/ofEpochSecond
+                -1 999999000 java.time.ZoneOffset/UTC)
+            ts-s (java.time.LocalDateTime/ofEpochSecond
+                  -1 0 java.time.ZoneOffset/UTC)
+            ts-ms (java.time.LocalDateTime/ofEpochSecond
+                   -1 999000000 java.time.ZoneOffset/UTC)
+            tm (java.time.LocalTime/of 23 59 59 999999000)
+            huge -170141183460469231731687303715884105728N
+            uhuge 340282366920938463463374607431768211455N
+            destroy-var (private-native-var 'duckdb-appender-destroy)
+            original-destroy @destroy-var
+            destroys (atom 0)
+            appended
+            (with-redefs-fn
+              {destroy-var (fn [p]
+                             (swap! destroys inc)
+                             (original-destroy p))}
+              #(jdbc.duckdb/append-rows!
+                conn
+                {:table "appender_types"
+                 :columns ["ts" "ts_s" "ts_ms" "tm" "huge" "uhuge" "score"]}
+                [[ts ts-s ts-ms tm huge uhuge 1.25]]))]
+        (check "Appender supports remaining exact scalar ABI paths" 1 appended)
+        (check "Appender destroys native state exactly once after success"
+               1 @destroys)
+        (check "Appender scalar ABI paths round-trip without narrowing"
+               [[ts ts-s ts-ms tm huge uhuge 1.25]]
+               (:rows (native/query-raw
+                       handle
+                       "select ts, ts_s, ts_ms, tm, huge, uhuge, score from appender_types"
+                       []))))
+      (let [destroy-var (private-native-var 'duckdb-appender-destroy)
+            original-destroy @destroy-var
+            destroys (atom 0)
+            failed?
+            (with-redefs-fn
+              {destroy-var (fn [p]
+                             (swap! destroys inc)
+                             (original-destroy p))}
+              #(throws?
+                (fn []
+                  (jdbc.duckdb/append-rows!
+                   conn {:table "appended" :columns ["id" "name"]}
+                   [[3 "ok"] [4 99]]))))]
+        (check "Appender observes a mid-row host type failure" true failed?)
+        (check "Appender destroys native state exactly once after mid-row failure"
+               1 @destroys)
+        (check "Appender clears buffered rows after mid-row failure"
+               0 (first (first (:rows (native/query-raw
+                                       handle
+                                       "select count(*) from appended where id >= 3" [])))))
+        (check "Handle remains usable after Appender cleanup"
+               1 (first (first (:rows (native/query-raw handle "select 1" []))))))
+      (native/query-raw handle "create table unique_rows (id bigint primary key)" [])
+      (let [destroy-var (private-native-var 'duckdb-appender-destroy)
+            original-destroy @destroy-var
+            destroys (atom 0)
+            failed?
+            (with-redefs-fn
+              {destroy-var (fn [p]
+                             (swap! destroys inc)
+                             (original-destroy p))}
+              #(throws?
+                (fn []
+                  (jdbc.duckdb/append-rows!
+                   conn {:table "unique_rows" :columns ["id"]}
+                   [[1] [1]]))))]
+        (check "Appender close surfaces deferred constraint failures" true failed?)
+        (check "Appender destroys native state exactly once after close failure"
+               1 @destroys))
+      (check "Appender rejects invalid identifiers before native creation"
+             true
+             (throws? #(jdbc.duckdb/append-rows!
+                        conn {:table "bad;drop" :columns ["id"]} [])))
+      (check "Appender rejects rows beyond its explicit bound"
+             true
+             (throws? #(jdbc.duckdb/append-rows!
+                        conn {:table "appended" :columns ["id"] :max-rows 1}
+                        [[10] [11]])))
+      (native/query-raw handle "create schema app_schema" [])
+      (native/query-raw handle "create table app_schema.scoped (id bigint)" [])
+      (check "Appender targets an explicit validated schema"
+             1
+             (jdbc.duckdb/append-rows!
+              conn {:schema "app_schema" :table "scoped" :columns ["id"]}
+              [[42]]))
+      (check "Appender explicit schema row is visible"
+             [[42]]
+             (:rows (native/query-raw handle "select id from app_schema.scoped" [])))
+      (native/query-raw handle "create table app_decimal (v decimal(5,2))" [])
+      (check "Appender rescales DECIMAL exactly to target metadata"
+             1
+             (jdbc.duckdb/append-rows!
+              conn {:table "app_decimal" :columns ["v"]}
+              [[(bigdec "1.2000")]]))
+      (check "Appender retains target DECIMAL width and scale"
+             [["1.20"]]
+             (:rows (native/query-raw handle "select v::varchar from app_decimal" [])))
+      (check "Appender rejects DECIMAL values requiring rounding"
+             true
+             (throws? #(jdbc.duckdb/append-rows!
+                        conn {:table "app_decimal" :columns ["v"]}
+                        [[(bigdec "1.234")]])))
+      (check "Appender rejects DECIMAL values exceeding target width"
+             true
+             (throws? #(jdbc.duckdb/append-rows!
+                        conn {:table "app_decimal" :columns ["v"]}
+                        [[(bigdec "1000.00")]])))
+      (native/query-raw handle "create table app_tx (id bigint)" [])
+      (jdbc/atomic conn
+        (jdbc.duckdb/append-rows!
+         conn {:table "app_tx" :columns ["id"]} [[1] [2]]))
+      (check "Appender participates in the ordinary connection commit"
+             [[1] [2]]
+             (:rows (native/query-raw handle "select id from app_tx order by id" [])))
+      (try
+        (jdbc/atomic conn
+          (jdbc.duckdb/append-rows!
+           conn {:table "app_tx" :columns ["id"]} [[3] [4]])
+          (throw (ex-info "rollback appender batch" {})))
+        (catch Throwable _ nil))
+      (check "Appender participates in the ordinary connection rollback"
+             [[1] [2]]
+             (:rows (native/query-raw handle "select id from app_tx order by id" [])))
+
+      (let [create-var (private-native-var 'duckdb-appender-create)
+            destroy-var (private-native-var 'duckdb-appender-destroy)
+            original-create @create-var
+            original-destroy @destroy-var
+            destroys (atom 0)
+            error (with-redefs-fn
+                    {create-var (fn [native-conn schema table out]
+                                  (original-create native-conn schema table out)
+                                  1)
+                     destroy-var (fn [p]
+                                   (swap! destroys inc)
+                                   (original-destroy p))}
+                    #(thrown-data
+                      (fn [] (jdbc.duckdb/append-rows!
+                              conn {:table "app_tx" :columns ["id"]} []))))]
+        (check "Appender surfaces an injected create failure"
+               :jdbc.duckdb.native/appender-create-failed (:type error))
+        (check "Appender destroys a partially returned create handle once"
+               1 @destroys))
+      (let [add-var (private-native-var 'duckdb-appender-add-column)
+            destroy-var (private-native-var 'duckdb-appender-destroy)
+            original-destroy @destroy-var
+            destroys (atom 0)
+            error (with-redefs-fn
+                    {add-var (fn [_ _] 1)
+                     destroy-var (fn [p]
+                                   (swap! destroys inc)
+                                   (original-destroy p))}
+                    #(thrown-data
+                      (fn [] (jdbc.duckdb/append-rows!
+                              conn {:table "app_tx" :columns ["id"]} []))))]
+        (check "Appender surfaces an injected column configuration failure"
+               :jdbc.duckdb.native/appender-column-failed (:type error))
+        (check "Appender destroys once after configuration failure" 1 @destroys))
+      (let [clear-var (private-native-var 'duckdb-appender-clear)
+            destroy-var (private-native-var 'duckdb-appender-destroy)
+            original-destroy @destroy-var
+            destroys (atom 0)
+            error (with-redefs-fn
+                    {clear-var (fn [_] 1)
+                     destroy-var (fn [p]
+                                   (swap! destroys inc)
+                                   (original-destroy p))}
+                    #(thrown-data
+                      (fn [] (jdbc.duckdb/append-rows!
+                              conn {:table "app_tx" :columns ["id"]} [["bad"]]))))]
+        (check "Appender surfaces an injected clear cleanup failure"
+               :jdbc.duckdb.native/appender-clear-failed (:type error))
+        (check "Appender clear failure retains the primary failure message"
+               true (some? (:primary-message error)))
+        (check "Appender destroys once after clear cleanup failure" 1 @destroys))
+      (let [destroy-var (private-native-var 'duckdb-appender-destroy)
+            original-destroy @destroy-var
+            destroys (atom 0)
+            error (with-redefs-fn
+                    {destroy-var (fn [p]
+                                   (swap! destroys inc)
+                                   (original-destroy p)
+                                   1)}
+                    #(thrown-data
+                      (fn [] (jdbc.duckdb/append-rows!
+                              conn {:table "app_tx" :columns ["id"]} [[5]]))))]
+        (check "Appender surfaces an injected destroy cleanup failure"
+               :jdbc.duckdb.native/appender-destroy-failed (:type error))
+        (check "Appender invokes a failing destroy exactly once" 1 @destroys))
+      (native/query-raw handle "create table lock_rows (id bigint)" [])
+      (let [create-var (private-native-var 'duckdb-appender-create)
+            original-create @create-var
+            entered (promise)
+            release (promise)
+            append-done (promise)
+            query-done (promise)
+            append-thread
+            (Thread.
+             #(deliver
+               append-done
+               (with-redefs-fn
+                 {create-var (fn [conn schema table out]
+                               (deliver entered true)
+                               @release
+                               (original-create conn schema table out))}
+                 (fn []
+                   (jdbc.duckdb/append-rows!
+                    conn {:table "lock_rows" :columns ["id"]} [[1]])))))
+            query-thread
+            (Thread. #(deliver query-done
+                               (native/query-raw handle "select count(*) from lock_rows" [])))]
+        (.start append-thread)
+        (check "Appender reaches native creation while owning the handle lock"
+               true (deref entered 2000 ::timeout))
+        (.start query-thread)
+        (check "Queries cannot overlap an Appender on the same handle"
+               ::timeout (deref query-done 100 ::timeout))
+        (deliver release true)
+        (check "Appender completes after releasing its native creation seam"
+               1 (deref append-done 2000 ::timeout))
+        (check "Waiting query resumes after Appender releases the handle lock"
+               [[1]] (:rows (deref query-done 2000 nil))))
+      (finally
+        (.close conn))))
   (let [conn (jdbc/connection "duckdb::memory:")]
     (.close conn) (.close conn)
     (check "idempotent close and use-after-close" true
-           (throws? #(jdbc/fetch conn "select 1"))))
+           (throws? #(jdbc/fetch conn "select 1")))
+    (check "Appender rejects an ordinary closed connection"
+           true
+           (throws? #(jdbc.duckdb/append-rows!
+                      conn {:table "anything" :columns ["id"]} []))))
+  (with-open [sqlite (jdbc/connection ":memory:")]
+    (check "Appender rejects an ordinary connection owned by another driver"
+           true
+           (throws? #(jdbc.duckdb/append-rows!
+                      sqlite {:table "anything" :columns ["id"]} []))))
   (property/run-properties!)
   (if (zero? @failures) (println "all checks passed")
       (throw (ex-info (str @failures " checks failed") {:failures @failures}))))

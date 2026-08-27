@@ -30,5 +30,37 @@ offset-bearing physical type and needs a separate `OffsetTime` ABI slice.
 Automatic integer parameters deliberately remain signed BIGINT binds. A plain
 Clojure integer carries no unsigned-width intent, so values above signed int64
 are rejected rather than guessed as one of DuckDB's four unsigned types.
+
+For bounded bulk loading, the driver-specific `jdbc.duckdb/append-rows!` API
+uses DuckDB's row-wise Appender without widening `db.driver`:
+
+```clojure
+(require '[db.jdbc]
+         '[jdbc.core :as jdbc]
+         '[jdbc.duckdb :as duckdb])
+
+(with-open [conn (jdbc/connection "duckdb:events.duckdb")]
+  (duckdb/append-rows!
+   conn
+   {:schema "main" :table "events" :columns ["id" "message"]
+    :max-rows 10000}
+   [[1 "started"] [2 "finished"]]))
+```
+
+The API accepts positional row vectors and the lossless scalar target types
+listed above, plus NULL. It validates a strict portable identifier subset,
+explicit column order, row width, type/range/precision, and a positive row
+bound before or during append. FLOAT, TIME_TZ, nested values, maps, and implicit
+casts are excluded. It serializes on the handle lock and destroys native
+appender state exactly once on success or failure. VARCHAR uses explicit UTF-8
+byte lengths, so embedded NULs are preserved. DECIMAL values are rescaled only
+when the target column's declared width and scale can represent the exact value;
+rounding and width overflow are rejected.
+
+The API accepts the same ordinary connection used by `jdbc/atomic`. It does not
+own a transaction: DuckDB may flush earlier complete chunks before a later row
+fails, so callers requiring all-or-nothing loading should call `append-rows!`
+inside `jdbc/atomic` with that same connection.
+
 DuckDB transactions are exposed as flat transactions; nested savepoints and
 generated keys are rejected by the shared capability layer.

@@ -1,10 +1,13 @@
 (ns jdbc.duckdb-property-test
   (:require [clojure.string :as str]
+            [db.jdbc-shim :as shim]
             [hegel.core :as h]
             [hegel.generator :as g]
             [hegel.stateful :as hs]
             [jdbc.core :as jdbc]
-            [jdbc.duckdb]))
+            [jdbc.duckdb :as duckdb]
+            [jdbc.duckdb.native :as native]
+            [jdbc.proto :as proto]))
 
 (def ^:private base-options
   {:database ""
@@ -206,6 +209,112 @@
                    (when-not (zero? (rem i null-every)) (str "row-" i))
                    (:s row)))))))
 
+(defn- appender-roundtrips! []
+  (run-property!
+   "duckdb/appender-roundtrips"
+   {:test-cases 12}
+   (fn [_]
+     (let [generated
+           (h/draw!
+            (g/vector
+             {:max-size 64}
+             (g/tuple (g/integer)
+                      (g/string {:max-size 32 :alphabet "abcXYZ09 -_lambda-λ😀\u0000"})
+                      (g/boolean)
+                      (g/bytes {:max-size 32})
+                      (g/integer -999999999 999999999))))
+           rows (mapv (fn [index [word text flag payload decimal-unscaled]]
+                        [index (mod word 18446744073709551616N)
+                         text flag payload
+                         (java.math.BigDecimal/valueOf decimal-unscaled 2)])
+                      (range) generated)
+           expected (mapv (fn [[index u text flag payload decimal]]
+                            [index u text flag (vec payload) decimal]) rows)
+           conn (jdbc/connection "duckdb::memory:")
+           handle (:handle (shim/driver-context (proto/connection conn) :duckdb))]
+       (try
+         (native/query-raw
+          handle
+          (str "create table app_prop (idx bigint, u ubigint, text varchar, "
+               "flag boolean, payload blob, amount decimal(12,2))")
+          [])
+         (require! "duckdb/appender/count" (count rows)
+                   (duckdb/append-rows!
+                    conn
+                    {:table "app_prop"
+                     :columns ["idx" "u" "text" "flag" "payload" "amount"]
+                     :max-rows 64}
+                    rows))
+         (let [actual (->> (:rows (native/query-raw
+                                   handle
+                                   (str "select idx, u, text, flag, payload, amount "
+                                        "from app_prop order by idx")
+                                   []))
+                           (mapv (fn [row] (update row 4 vec))))]
+           (require! "duckdb/appender/rows" expected actual))
+         (require! "duckdb/appender/reject-lossy-decimal" true
+                   (throws? #(duckdb/append-rows!
+                              conn
+                              {:table "app_prop"
+                               :columns ["idx" "u" "text" "flag" "payload" "amount"]}
+                              [[999 0 "lossy" true (byte-array []) (bigdec "0.001")]])))
+         (finally
+           (.close conn)))))))
+
+(defn- appender-swarm! []
+  (run-property!
+   "duckdb/appender-swarm"
+   {:test-cases 8 :stateful-step-count 16}
+   (fn [_]
+     (let [conn (jdbc/connection "duckdb::memory:")
+           handle (:handle (shim/driver-context (proto/connection conn) :duckdb))]
+       (try
+         (native/query-raw handle "create table app_swarm (id bigint, value varchar)" [])
+         (hs/run!
+          {:initial-state {:conn conn :handle handle :model []}
+           :rules
+           [(hs/rule
+             :append-batch
+             (fn [{:keys [conn model] :as state}]
+               (let [size (h/draw! (g/integer 1 5))
+                     texts (h/draw! (g/vector {:size size}
+                                              (g/string {:max-size 16
+                                                         :alphabet "abcXYZ09-_"})))
+                     start (count model)
+                     rows (mapv vector (range start (+ start size)) texts)]
+                 (require! "duckdb/appender-swarm/count" size
+                           (duckdb/append-rows!
+                            conn {:table "app_swarm" :columns ["id" "value"]
+                                    :max-rows 5}
+                            rows))
+                 (assoc state :model (into model rows)))))
+            (hs/rule
+             :query
+             (fn [{:keys [handle model] :as state}]
+               (require! "duckdb/appender-swarm/query" model
+                         (:rows (native/query-raw
+                                 handle
+                                 "select id, value from app_swarm order by id" [])))
+               state))
+            (hs/rule
+             :reject-bad-width
+             (fn [{:keys [conn] :as state}]
+               (require! "duckdb/appender-swarm/bad-width" true
+                         (throws? #(duckdb/append-rows!
+                                    conn
+                                    {:table "app_swarm" :columns ["id" "value"]}
+                                    [[1]])))
+               state))]
+           :invariants
+           [(hs/invariant
+             :database-matches-model
+             (fn [{:keys [handle model]}]
+               (= model (:rows (native/query-raw
+                                handle
+                                "select id, value from app_swarm order by id" [])))))]})
+         (finally
+           (.close conn)))))))
+
 (defn- lifecycle-swarm! []
   (run-property!
    "duckdb/lifecycle-swarm"
@@ -253,4 +362,6 @@
   (hugeint-boundary-roundtrips!)
   (unsigned-scalar-roundtrips!)
   (multi-chunk-roundtrips!)
+  (appender-roundtrips!)
+  (appender-swarm!)
   (lifecycle-swarm!))

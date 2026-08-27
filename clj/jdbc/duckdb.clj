@@ -4,7 +4,9 @@
   native library or touches the network by itself (jdbc.duckdb.native defers
   that to the first connection open)."
   (:require [clojure.string :as str]
+            [db.jdbc-shim :as shim]
             [db.driver :as driver]
+            [jdbc.proto :as proto]
             [jdbc.duckdb.native :as native]))
 
 (defn- spec-path [spec]
@@ -30,3 +32,15 @@
     (execute-handle [_ handle sql params] (native/query-raw handle sql params))))
 
 (driver/register! duckdb-driver)
+
+(defn append-rows!
+  "Append bounded positional rows through DuckDB's native Appender API.
+
+  `conn` is an ordinary clojure.jdbc/next.jdbc connection. `opts` requires
+  `:table` and `:columns`; optional keys are `:schema` (default `main`) and
+  `:max-rows` (default 10000).
+  See the README for supported scalar types and failure/transaction semantics."
+  [conn opts rows]
+  (let [shim-conn (proto/connection conn)
+        {:keys [handle]} (shim/driver-context shim-conn :duckdb)]
+    (native/append-rows! handle opts rows)))
