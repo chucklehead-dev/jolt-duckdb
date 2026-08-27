@@ -1,0 +1,17 @@
+# jolt-duckdb
+
+An in-process DuckDB driver for Jolt's shared `jdbc.core` driver SPI.
+Requiring `jdbc.duckdb` registers `duckdb:` without loading or downloading the
+native library. Run `jolt -M:setup-native` for the pinned DuckDB 1.5.5 release,
+or set `JOLT_DUCKDB_LIB`.
+
+```clojure
+(require '[db.jdbc] '[jdbc.duckdb] '[jdbc.core :as jdbc])
+(with-open [conn (jdbc/connection "duckdb::memory:")]
+  (jdbc/fetch conn ["select ? as answer" 42]))
+```
+
+SQL vectors produced by HoneySQL work unchanged. The initial decoder supports
+booleans, signed integers through BIGINT, FLOAT/DOUBLE, VARCHAR, BLOB, and NULL.
+DuckDB transactions are exposed as flat transactions; nested savepoints and
+generated keys are rejected by the shared capability layer.

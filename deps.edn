@@ -1,0 +1,17 @@
+{:paths ["clj"]
+
+ ;; The frozen db.driver SPI (db commit 0ccf479, "feat(db): add extensible
+ ;; native driver SPI"). Read-only: this library implements db.driver/Driver
+ ;; and calls db.driver/register! from jdbc.duckdb, same as db.sqlite/db.pg do
+ ;; from db.builtin.
+ :deps {io.github.jolt-lang/db
+        {:local/root "/home/chuck/ai-src/worktrees/db-embedded-spi"}
+        com.github.seancorfield/honeysql
+        {:git/url "https://github.com/seancorfield/honeysql.git"
+         :git/sha "308d5a741825cb13ded6d4766041306a61181acb"}}
+
+ :aliases {:setup-native {:main-opts ["-m" "jdbc.duckdb.install"]}
+           :test {:extra-paths ["clj-test"]
+                  :main-opts ["-m" "jdbc.duckdb-test"]}}
+ :tasks {setup-native "jolt -M:setup-native"
+         test "jolt -M:test"}}
