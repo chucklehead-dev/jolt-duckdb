@@ -9,7 +9,22 @@
   `jolt -M:setup-native` (jdbc.duckdb.install) rather than downloading
   anything."
   (:require [clojure.string :as str]
+            [jdbc.proto :as proto]
             [jolt.ffi :as ffi]))
+
+;; Jolt's protocol dispatch does not currently route modeled java.time and
+;; BigDecimal values through clojure.jdbc's Object fallback. These are already
+;; decoded user values, so make their result-set conversion explicitly the
+;; identity operation.
+(extend-protocol proto/ISQLResultSetReadColumn
+  java.time.LocalDate
+  (from-sql-type [this _conn _metadata _index] this)
+
+  java.time.LocalDateTime
+  (from-sql-type [this _conn _metadata _index] this)
+
+  java.math.BigDecimal
+  (from-sql-type [this _conn _metadata _index] this))
 
 (def version "1.5.5")
 
@@ -121,6 +136,10 @@
 (ffi/defcfn duckdb-column-count "duckdb_column_count" [:pointer] :uint64)
 (ffi/defcfn duckdb-column-name "duckdb_column_name" [:pointer :uint64] :string)
 (ffi/defcfn duckdb-column-type "duckdb_column_type" [:pointer :uint64] :int32)
+(ffi/defcfn duckdb-column-logical-type "duckdb_column_logical_type" [:pointer :uint64] :pointer)
+(ffi/defcfn duckdb-decimal-scale "duckdb_decimal_scale" [:pointer] :uint8)
+(ffi/defcfn duckdb-decimal-internal-type "duckdb_decimal_internal_type" [:pointer] :int32)
+(ffi/defcfn duckdb-destroy-logical-type "duckdb_destroy_logical_type" [:pointer] :void)
 (ffi/defcfn duckdb-rows-changed "duckdb_rows_changed" [:pointer] :uint64)
 
 ;; duckdb_fetch_chunk and duckdb_result_return_type take the duckdb_result BY
@@ -325,7 +344,9 @@
 (def ^:private TY-BOOLEAN 1) (def ^:private TY-TINYINT 2) (def ^:private TY-SMALLINT 3)
 (def ^:private TY-INTEGER 4) (def ^:private TY-BIGINT 5)
 (def ^:private TY-FLOAT 10) (def ^:private TY-DOUBLE 11)
+(def ^:private TY-TIMESTAMP 12) (def ^:private TY-DATE 13)
 (def ^:private TY-VARCHAR 17) (def ^:private TY-BLOB 18)
+(def ^:private TY-DECIMAL 19)
 
 (defn- decode-bool [ptr row] (not (zero? (ffi/read ptr :uint8 row))))
 (defn- decode-tinyint [ptr row] (ffi/read ptr :int8 row))
@@ -334,6 +355,14 @@
 (defn- decode-bigint [ptr row] (ffi/read ptr :int64 (* row 8)))
 (defn- decode-float [ptr row] (ffi/read ptr :float (* row 4)))
 (defn- decode-double [ptr row] (ffi/read ptr :double (* row 8)))
+(defn- decode-date [ptr row]
+  (java.time.LocalDate/ofEpochDay (ffi/read ptr :int32 (* row 4))))
+
+(defn- decode-timestamp [ptr row]
+  (let [micros (ffi/read ptr :int64 (* row 8))
+        seconds (Math/floorDiv micros 1000000)
+        nanos (* (Math/floorMod micros 1000000) 1000)]
+    (java.time.LocalDateTime/ofEpochSecond seconds nanos java.time.ZoneOffset/UTC)))
 
 ;; duckdb_string_t is a 16-byte union: a uint32 length, then either 12 inline
 ;; data bytes (length <= 12) or a 4-byte prefix followed by an 8-byte
@@ -354,7 +383,50 @@
   (let [[length addr] (string-t-length+addr ptr row)]
     (ffi/read-array addr length)))
 
-(defn- decoder-for [type]
+(defn- destroy-logical-type! [logical-type]
+  (when-not (ffi/null? logical-type)
+    (ffi/with-out [p :pointer]
+      (ffi/write p :pointer 0 logical-type)
+      (duckdb-destroy-logical-type p))))
+
+(defn- decimal-string [unscaled scale]
+  (if (zero? scale)
+    (str unscaled)
+    (let [negative? (neg? unscaled)
+          digits (str (if negative? (- unscaled) unscaled))
+          padded (str (apply str (repeat (max 0 (- (inc scale) (count digits))) "0"))
+                      digits)
+          split (- (count padded) scale)]
+      (str (when negative? "-")
+           (subs padded 0 split) "." (subs padded split)))))
+
+(defn- decimal-decoder [result-ptr column]
+  (let [logical-type (duckdb-column-logical-type result-ptr column)]
+    (when (ffi/null? logical-type)
+      (throw (sql-ex "duckdb_column_logical_type returned null for DECIMAL"
+                     {:column column})))
+    (try
+      (let [scale (duckdb-decimal-scale logical-type)
+            internal-type (duckdb-decimal-internal-type logical-type)
+            read-unscaled
+            (case internal-type
+              3 (fn [ptr row] (ffi/read ptr :int16 (* row 2)))
+              4 (fn [ptr row] (ffi/read ptr :int32 (* row 4)))
+              5 (fn [ptr row] (ffi/read ptr :int64 (* row 8)))
+              16 (fn [ptr row]
+                   (let [offset (* row 16)
+                         lower (ffi/read ptr :uint64 offset)
+                         upper (ffi/read ptr :int64 (+ offset 8))]
+                     (+ (*' upper 18446744073709551616N) lower)))
+              (throw (sql-ex (str "unsupported DuckDB DECIMAL physical type: " internal-type)
+                             {:type TY-DECIMAL :internal-type internal-type
+                              :column column})))]
+        (fn [ptr row]
+          (bigdec (decimal-string (read-unscaled ptr row) scale))))
+      (finally
+        (destroy-logical-type! logical-type)))))
+
+(defn- decoder-for [result-ptr column type]
   (case type
     1  decode-bool
     2  decode-tinyint
@@ -363,8 +435,11 @@
     5  decode-bigint
     10 decode-float
     11 decode-double
+    12 decode-timestamp
+    13 decode-date
     17 decode-varchar
     18 decode-blob
+    19 (decimal-decoder result-ptr column)
     (throw (sql-ex (str "unsupported DuckDB result column type: " type) {:type type}))))
 
 ;; A validity word is an unsigned 64-bit mask, so it can carry the high bit
@@ -396,7 +471,8 @@
   (if (= RETURN-TYPE-QUERY-RESULT (duckdb-result-return-type result-ptr))
     (let [ncol (duckdb-column-count result-ptr)
           labels (mapv #(duckdb-column-name result-ptr %) (range ncol))
-          decoders (mapv #(decoder-for (duckdb-column-type result-ptr %)) (range ncol))]
+          decoders (mapv #(decoder-for result-ptr % (duckdb-column-type result-ptr %))
+                         (range ncol))]
       (loop [rows (transient [])]
         (let [chunk (duckdb-fetch-chunk result-ptr)]
           (if (ffi/null? chunk)

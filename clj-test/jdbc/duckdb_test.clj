@@ -24,6 +24,28 @@
     (check "nil binding" 1 (jdbc/execute! conn ["insert into item values (?, ?, ?)" 2 nil (byte-array [])]))
     (check "scalar decoding" {:b true :i 42 :d 1.5 :s "hello" :n nil}
            (jdbc/fetch-one conn "select true b, 42::bigint i, 1.5::double d, 'hello' s, NULL::varchar n"))
+    (let [row (jdbc/fetch-one
+               conn
+               "select date '1969-12-31' d, timestamp '1969-12-31 23:59:59.999999' ts")]
+      (check "DATE decoding uses LocalDate" java.time.LocalDate (class (:d row)))
+      (check "DATE decoding preserves pre-epoch values" "1969-12-31" (str (:d row)))
+      (check "TIMESTAMP decoding uses LocalDateTime" java.time.LocalDateTime (class (:ts row)))
+      (check "TIMESTAMP decoding preserves negative subsecond values"
+             "1969-12-31T23:59:59.999999" (str (:ts row))))
+    (let [row (jdbc/fetch-one
+               conn
+               (str "select -12.34::decimal(4,2) d16, "
+                    "123456.789::decimal(9,3) d32, "
+                    "-123456789012.345678::decimal(18,6) d64, "
+                    "12345678901234567890.1234567890::decimal(30,10) d128"))
+          values (mapv row [:d16 :d32 :d64 :d128])]
+      (check "DECIMAL decoding stays exact across physical widths"
+             ["-12.34" "123456.789" "-123456789012.345678"
+              "12345678901234567890.1234567890"]
+             (mapv str values))
+      (check "DECIMAL decoding returns BigDecimal values"
+             [true true true true]
+             (mapv decimal? values)))
     (check "blob decoding" [0 -1 2]
            (vec (:payload (jdbc/fetch-one conn ["select payload from item where id = ?" 1]))))
     (check "empty blob differs from nil" 0

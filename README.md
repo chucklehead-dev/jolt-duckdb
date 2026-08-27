@@ -12,6 +12,8 @@ or set `JOLT_DUCKDB_LIB`.
 ```
 
 SQL vectors produced by HoneySQL work unchanged. The initial decoder supports
-booleans, signed integers through BIGINT, FLOAT/DOUBLE, VARCHAR, BLOB, and NULL.
+booleans, signed integers through BIGINT, FLOAT/DOUBLE, exact DECIMAL values,
+DATE as `java.time.LocalDate`, TIMESTAMP as `java.time.LocalDateTime`, VARCHAR,
+BLOB, and NULL.
 DuckDB transactions are exposed as flat transactions; nested savepoints and
 generated keys are rejected by the shared capability layer.

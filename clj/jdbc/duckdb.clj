@@ -23,6 +23,7 @@
        :uri-prefixes ["duckdb:"]
        :product-name "DuckDB"
        :capabilities {:transactions :flat :generated-keys :none}
+       :constraints {:active-storage-paths :multiple}
        :schema-sql nil})
     (open-handle [_ spec] (native/open! (spec-path spec)))
     (close-handle [_ handle] (native/close! handle))
