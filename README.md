@@ -14,11 +14,18 @@ or set `JOLT_DUCKDB_LIB`.
 SQL vectors produced by HoneySQL work unchanged. The initial decoder supports
 booleans, signed integers through HUGEINT, the complete unsigned UHUGEINT
 domain, FLOAT/DOUBLE, exact DECIMAL values,
-DATE as `java.time.LocalDate`, TIMESTAMP as `java.time.LocalDateTime`, VARCHAR,
-BLOB, and NULL.
-The same `LocalDate`, microsecond-aligned `LocalDateTime`, and `BigDecimal`
-values can be used as prepared-statement parameters. DuckDB DECIMAL parameters
-retain exact scale and precision through width 38; finer-than-microsecond
-timestamps and wider decimals are rejected instead of being rounded silently.
+DATE as `java.time.LocalDate`, TIME/TIME_NS as `java.time.LocalTime`, UUID as
+`java.util.UUID`, TIMESTAMP plus its second/millisecond/nanosecond variants as
+`java.time.LocalDateTime`, TIMESTAMP_TZ as `java.time.Instant`, VARCHAR, BLOB,
+and NULL.
+The same `LocalDate`, nanosecond-precise `LocalTime`, UUID,
+microsecond-aligned `LocalDateTime`/`Instant`, and `BigDecimal` values can be
+used as prepared-statement parameters. DuckDB DECIMAL parameters retain exact
+scale and precision through width 38; finer-than-microsecond
+`LocalDateTime`/`Instant` parameters and wider decimals are rejected instead
+of being rounded silently.
+DuckDB's timestamp infinities are also rejected because `java.time` has no
+lossless infinity value. TIME_TZ is not yet exposed: unlike TIME it is a packed
+offset-bearing physical type and needs a separate `OffsetTime` ABI slice.
 DuckDB transactions are exposed as flat transactions; nested savepoints and
 generated keys are rejected by the shared capability layer.

@@ -71,6 +71,34 @@
       (check "TIMESTAMP decoding uses LocalDateTime" java.time.LocalDateTime (class (:ts row)))
       (check "TIMESTAMP decoding preserves negative subsecond values"
              "1969-12-31T23:59:59.999999" (str (:ts row))))
+    (let [uuid-zero (java.util.UUID/fromString "00000000-0000-0000-0000-000000000000")
+          uuid-high (java.util.UUID/fromString "ffffffff-ffff-ffff-ffff-ffffffffffff")
+          row (jdbc/fetch-one
+               conn
+               (str "select time '23:59:59.999999' tm, "
+                    "cast('23:59:59.999999999' as TIME_NS) tm_ns, "
+                    "cast('1969-12-31 23:59:59' as TIMESTAMP_S) ts_s, "
+                    "cast('1969-12-31 23:59:59.999' as TIMESTAMP_MS) ts_ms, "
+                    "cast('1969-12-31 23:59:59.999999999' as TIMESTAMP_NS) ts_ns, "
+                    "TIMESTAMPTZ '1969-12-31 23:59:59.999999+00' ts_tz, "
+                    "UUID '00000000-0000-0000-0000-000000000000' uuid_zero, "
+                    "UUID 'ffffffff-ffff-ffff-ffff-ffffffffffff' uuid_high"))]
+      (check "TIME decodes to LocalTime at microsecond precision"
+             (java.time.LocalTime/of 23 59 59 999999000) (:tm row))
+      (check "TIME_NS decodes to LocalTime without narrowing"
+             (java.time.LocalTime/of 23 59 59 999999999) (:tm_ns row))
+      (check "TIMESTAMP_S preserves negative epoch seconds"
+             "1969-12-31T23:59:59" (str (:ts_s row)))
+      (check "TIMESTAMP_MS preserves negative epoch milliseconds"
+             "1969-12-31T23:59:59.999" (str (:ts_ms row)))
+      (check "TIMESTAMP_NS preserves negative epoch nanoseconds"
+             "1969-12-31T23:59:59.999999999" (str (:ts_ns row)))
+      (check "TIMESTAMP_TZ decodes as an absolute Instant"
+             (java.time.Instant/parse "1969-12-31T23:59:59.999999Z") (:ts_tz row))
+      (check "UUID zero bits survive DuckDB's physical sign-bit transform"
+             uuid-zero (:uuid_zero row))
+      (check "UUID all-one bits survive DuckDB's physical sign-bit transform"
+             uuid-high (:uuid_high row)))
     (let [date (java.time.LocalDate/ofEpochDay -1)
           timestamp (java.time.LocalDateTime/ofEpochSecond
                      -1 999999000 java.time.ZoneOffset/UTC)
@@ -83,6 +111,17 @@
              timestamp (:ts row))
       (check "BigDecimal parameter binding preserves precision and scale"
              decimal (:n row)))
+    (let [time (java.time.LocalTime/of 12 34 56 123456789)
+          instant (java.time.Instant/parse "2024-01-02T03:04:05.123456Z")
+          uuid (java.util.UUID/fromString "00112233-4455-6677-8899-aabbccddeeff")
+          row (jdbc/fetch-one conn ["select ? tm, ? ts_tz, ? id"
+                                    time instant uuid])]
+      (check "LocalTime parameter retains nanosecond TIME_NS precision"
+             time (:tm row))
+      (check "Instant parameter retains TIMESTAMP_TZ microseconds"
+             instant (:ts_tz row))
+      (check "UUID parameter retains its logical type and all 128 bits"
+             uuid (:id row)))
     (check "LocalDateTime binding rejects sub-microsecond precision"
            true
            (throws? #(jdbc/fetch-one
@@ -90,6 +129,24 @@
                       ["select ? ts"
                        (java.time.LocalDateTime/ofEpochSecond
                         0 1 java.time.ZoneOffset/UTC)])))
+    (let [reserved -9223372036854775808N
+          seconds (Math/floorDiv reserved 1000000)
+          nanos (* (Math/floorMod reserved 1000000) 1000)]
+      (check "LocalDateTime binding rejects DuckDB's reserved infinity sentinel"
+             true
+             (throws? #(jdbc/fetch-one
+                        conn
+                        ["select ? ts"
+                         (java.time.LocalDateTime/ofEpochSecond
+                          seconds nanos java.time.ZoneOffset/UTC)]))))
+    (check "Instant binding rejects sub-microsecond precision"
+           true
+           (throws? #(jdbc/fetch-one
+                      conn
+                      ["select ? ts_tz" (java.time.Instant/ofEpochSecond 0 1)])))
+    (check "infinite DuckDB timestamps are rejected explicitly"
+           true
+           (throws? #(jdbc/fetch-one conn "select TIMESTAMP 'infinity' ts")))
     (check "LocalDate binding rejects values outside DuckDB's day range"
            true
            (throws? #(jdbc/fetch-one

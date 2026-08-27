@@ -23,6 +23,15 @@
   java.time.LocalDateTime
   (from-sql-type [this _conn _metadata _index] this)
 
+  java.time.LocalTime
+  (from-sql-type [this _conn _metadata _index] this)
+
+  java.time.Instant
+  (from-sql-type [this _conn _metadata _index] this)
+
+  java.util.UUID
+  (from-sql-type [this _conn _metadata _index] this)
+
   java.math.BigDecimal
   (from-sql-type [this _conn _metadata _index] this))
 
@@ -35,6 +44,18 @@
   (set-stmt-parameter! [this _conn stmt index] (.setObject stmt index this))
 
   java.time.LocalDateTime
+  (as-sql-type [this _conn] this)
+  (set-stmt-parameter! [this _conn stmt index] (.setObject stmt index this))
+
+  java.time.LocalTime
+  (as-sql-type [this _conn] this)
+  (set-stmt-parameter! [this _conn stmt index] (.setObject stmt index this))
+
+  java.time.Instant
+  (as-sql-type [this _conn] this)
+  (set-stmt-parameter! [this _conn stmt index] (.setObject stmt index this))
+
+  java.util.UUID
   (as-sql-type [this _conn] this)
   (set-stmt-parameter! [this _conn stmt index] (.setObject stmt index this))
 
@@ -127,6 +148,9 @@
 (def ^:private timestamp-layout
   (ffi/layout [:struct [[:micros :int64]]]))
 
+(def ^:private time-ns-layout
+  (ffi/layout [:struct [[:nanos :int64]]]))
+
 (def ^:private hugeint-layout
   (ffi/layout [:struct [[:lower :uint64]
                         [:upper :int64]]]))
@@ -171,6 +195,10 @@
   "duckdb_bind_timestamp"
   [:pointer :uint64 [:by-value [:struct [[:micros :int64]]]]]
   :int)
+(ffi/defcfn duckdb-bind-timestamp-tz
+  "duckdb_bind_timestamp_tz"
+  [:pointer :uint64 [:by-value [:struct [[:micros :int64]]]]]
+  :int)
 (ffi/defcfn duckdb-bind-decimal
   "duckdb_bind_decimal"
   [:pointer :uint64
@@ -181,6 +209,17 @@
   :int)
 (ffi/defcfn duckdb-bind-varchar "duckdb_bind_varchar" [:pointer :uint64 :string] :int)
 (ffi/defcfn duckdb-bind-blob "duckdb_bind_blob" [:pointer :uint64 :pointer :uint64] :int)
+(ffi/defcfn duckdb-bind-value "duckdb_bind_value" [:pointer :uint64 :pointer] :int)
+(ffi/defcfn duckdb-create-time-ns
+  "duckdb_create_time_ns"
+  [[:by-value [:struct [[:nanos :int64]]]]]
+  :pointer)
+(ffi/defcfn duckdb-create-uuid
+  "duckdb_create_uuid"
+  [[:by-value [:struct [[:lower :uint64]
+                        [:upper :uint64]]]]]
+  :pointer)
+(ffi/defcfn duckdb-destroy-value "duckdb_destroy_value" [:pointer] :void)
 
 (ffi/defcfn duckdb-execute-prepared "duckdb_execute_prepared" [:pointer :pointer] :int :blocking)
 (ffi/defcfn duckdb-destroy-result "duckdb_destroy_result" [:pointer] :void :blocking)
@@ -408,13 +447,66 @@
       (throw (sql-ex "DuckDB TIMESTAMP bind requires microsecond precision"
                      {:index i :nanoseconds nanos})))
     (let [micros (+ (*' seconds 1000000) (quot nanos 1000))]
-      (when (or (< micros -9223372036854775808N)
-                (> micros 9223372036854775807N))
-        (throw (sql-ex "DuckDB TIMESTAMP bind is outside the int64 microsecond range"
+      ;; DuckDB reserves both int64 endpoints for timestamp infinities.
+      (when (or (<= micros -9223372036854775808N)
+                (>= micros 9223372036854775807N))
+        (throw (sql-ex "DuckDB TIMESTAMP bind is outside the finite int64 microsecond range"
                        {:index i :value (str v)})))
       (ffi/with-layout [timestamp timestamp-layout]
         (ffi/write timestamp :int64 0 micros)
         (duckdb-bind-timestamp stmt i timestamp)))))
+
+(defn- destroy-value! [value]
+  (when-not (ffi/null? value)
+    (ffi/with-out [p :pointer]
+      (ffi/write p :pointer 0 value)
+      (duckdb-destroy-value p))))
+
+(defn- bind-owned-value! [stmt i value]
+  (when (ffi/null? value)
+    (throw (sql-ex "DuckDB value construction failed" {:index i})))
+  (try
+    (duckdb-bind-value stmt i value)
+    (finally
+      (destroy-value! value))))
+
+(defn- bind-time! [stmt i v]
+  ;; LocalTime is nanosecond precise, and DuckDB 1.5.5's typed value API has a
+  ;; matching TIME_NS representation. The older duckdb_bind_time entry point is
+  ;; only microsecond precise and would silently narrow valid host values.
+  (let [nanos (.toNanoOfDay v)]
+    (ffi/with-layout [time time-ns-layout]
+      (ffi/write-field time time-ns-layout :nanos nanos)
+      (bind-owned-value! stmt i (duckdb-create-time-ns time)))))
+
+(defn- bind-instant! [stmt i v]
+  (let [seconds (.getEpochSecond v)
+        nanos (.getNano v)]
+    (when-not (zero? (rem nanos 1000))
+      (throw (sql-ex "DuckDB TIMESTAMP_TZ bind requires microsecond precision"
+                     {:index i :nanoseconds nanos})))
+    (let [micros (+ (*' seconds 1000000) (quot nanos 1000))]
+      (when (or (< micros -9223372036854775807N)
+                (> micros 9223372036854775806N))
+        (throw (sql-ex "DuckDB TIMESTAMP_TZ bind is outside the finite int64 microsecond range"
+                       {:index i :value (str v)})))
+      (ffi/with-layout [timestamp timestamp-layout]
+        (ffi/write-field timestamp timestamp-layout :micros micros)
+        (duckdb-bind-timestamp-tz stmt i timestamp)))))
+
+(defn- unsigned-word [signed]
+  (mod signed 18446744073709551616N))
+
+(defn- bind-uuid! [stmt i v]
+  ;; duckdb_create_uuid consumes the natural unsigned UUID halves. Using the
+  ;; typed value API is essential: duckdb_bind_uhugeint would erase UUID's
+  ;; logical type even though the bits happen to fit the same two-word struct.
+  (ffi/with-layout [uuid uhugeint-layout]
+    (ffi/write-field uuid uhugeint-layout :lower
+                     (unsigned-word (.getLeastSignificantBits v)))
+    (ffi/write-field uuid uhugeint-layout :upper
+                     (unsigned-word (.getMostSignificantBits v)))
+    (bind-owned-value! stmt i (duckdb-create-uuid uuid))))
 
 (defn- bind-params! [stmt params]
   (loop [i 1 ps (seq params)]
@@ -426,6 +518,9 @@
                  (integer? v) (duckdb-bind-int64 stmt i (long v))
                  (instance? java.time.LocalDate v) (bind-date! stmt i v)
                  (instance? java.time.LocalDateTime v) (bind-timestamp! stmt i v)
+                 (instance? java.time.LocalTime v) (bind-time! stmt i v)
+                 (instance? java.time.Instant v) (bind-instant! stmt i v)
+                 (instance? java.util.UUID v) (bind-uuid! stmt i v)
                  (decimal? v) (bind-decimal! stmt i v)
                  (number? v)  (duckdb-bind-double stmt i (double v))
                  (string? v)  (duckdb-bind-varchar stmt i v)
@@ -465,6 +560,10 @@
 (def ^:private TY-HUGEINT 16) (def ^:private TY-UHUGEINT 32)
 (def ^:private TY-FLOAT 10) (def ^:private TY-DOUBLE 11)
 (def ^:private TY-TIMESTAMP 12) (def ^:private TY-DATE 13)
+(def ^:private TY-TIME 14)
+(def ^:private TY-TIMESTAMP-S 20) (def ^:private TY-TIMESTAMP-MS 21)
+(def ^:private TY-TIMESTAMP-NS 22) (def ^:private TY-UUID 27)
+(def ^:private TY-TIMESTAMP-TZ 31) (def ^:private TY-TIME-NS 39)
 (def ^:private TY-VARCHAR 17) (def ^:private TY-BLOB 18)
 (def ^:private TY-DECIMAL 19)
 
@@ -496,11 +595,82 @@
 (defn- decode-date [ptr row]
   (java.time.LocalDate/ofEpochDay (ffi/read ptr :int32 (* row 4))))
 
+(def ^:private NANOS-PER-DAY 86400000000000)
+(def ^:private MIN-I64 -9223372036854775808)
+(def ^:private MAX-I64 9223372036854775807)
+
+(defn- finite-timestamp-value! [value type row]
+  ;; DuckDB reserves the two int64 endpoints for -infinity/+infinity for every
+  ;; timestamp precision. java.time has no lossless infinity representation.
+  (when (or (= value MIN-I64) (= value MAX-I64))
+    (throw (sql-ex "DuckDB infinite timestamp cannot be represented by java.time"
+                   {:type type :row row :value value})))
+  value)
+
+(defn- local-date-time-from-units [value units-per-second nanos-per-unit type row]
+  (let [value (finite-timestamp-value! value type row)
+        seconds (Math/floorDiv value units-per-second)
+        nanos (* (Math/floorMod value units-per-second) nanos-per-unit)]
+    (try
+      (java.time.LocalDateTime/ofEpochSecond seconds nanos java.time.ZoneOffset/UTC)
+      (catch Throwable t
+        (throw (sql-ex "DuckDB timestamp is outside java.time.LocalDateTime's finite range"
+                       {:type type :row row :value value}))))))
+
+(defn- instant-from-micros [value row]
+  (let [value (finite-timestamp-value! value TY-TIMESTAMP-TZ row)
+        seconds (Math/floorDiv value 1000000)
+        nanos (* (Math/floorMod value 1000000) 1000)]
+    (try
+      (java.time.Instant/ofEpochSecond seconds nanos)
+      (catch Throwable t
+        (throw (sql-ex "DuckDB TIMESTAMP_TZ is outside java.time.Instant's finite range"
+                       {:type TY-TIMESTAMP-TZ :row row :value value}))))))
+
 (defn- decode-timestamp [ptr row]
-  (let [micros (ffi/read ptr :int64 (* row 8))
-        seconds (Math/floorDiv micros 1000000)
-        nanos (* (Math/floorMod micros 1000000) 1000)]
-    (java.time.LocalDateTime/ofEpochSecond seconds nanos java.time.ZoneOffset/UTC)))
+  (local-date-time-from-units (ffi/read ptr :int64 (* row 8))
+                              1000000 1000 TY-TIMESTAMP row))
+(defn- decode-timestamp-s [ptr row]
+  (local-date-time-from-units (ffi/read ptr :int64 (* row 8))
+                              1 1000000000 TY-TIMESTAMP-S row))
+(defn- decode-timestamp-ms [ptr row]
+  (local-date-time-from-units (ffi/read ptr :int64 (* row 8))
+                              1000 1000000 TY-TIMESTAMP-MS row))
+(defn- decode-timestamp-ns [ptr row]
+  (local-date-time-from-units (ffi/read ptr :int64 (* row 8))
+                              1000000000 1 TY-TIMESTAMP-NS row))
+(defn- decode-timestamp-tz [ptr row]
+  (instant-from-micros (ffi/read ptr :int64 (* row 8)) row))
+
+(defn- local-time-from-nanos [nanos type row]
+  (when (or (neg? nanos) (>= nanos NANOS-PER-DAY))
+    (throw (sql-ex "DuckDB TIME value is outside one civil day"
+                   {:type type :row row :value nanos})))
+  (java.time.LocalTime/ofNanoOfDay nanos))
+
+(defn- decode-time [ptr row]
+  (local-time-from-nanos (*' (ffi/read ptr :int64 (* row 8)) 1000)
+                         TY-TIME row))
+(defn- decode-time-ns [ptr row]
+  (local-time-from-nanos (ffi/read ptr :int64 (* row 8)) TY-TIME-NS row))
+
+(defn- unsigned-to-signed-word [word]
+  (if (>= word 9223372036854775808N)
+    (- word 18446744073709551616N)
+    word))
+
+(defn- decode-uuid [ptr row]
+  ;; DuckDB stores UUID in HUGEINT physical vectors with the upper word's sign
+  ;; bit flipped so signed HUGEINT ordering matches unsigned UUID ordering.
+  ;; BaseUUID::ToUHugeint/FromUHugeint expose the natural UUID words at the C
+  ;; value API; undoing that flip here produces java.util.UUID's two signed
+  ;; constructor words without a string or floating-point conversion.
+  (let [value-ptr (+ ptr (* row (ffi/layout-size hugeint-layout)))
+        lower (ffi/read-field value-ptr hugeint-layout :lower)
+        stored-upper (ffi/read-field value-ptr hugeint-layout :upper)
+        natural-upper (+ stored-upper 9223372036854775808N)]
+    (java.util.UUID. (unsigned-to-signed-word natural-upper)
+                     (unsigned-to-signed-word lower))))
 
 ;; duckdb_string_t is a 16-byte union: a uint32 length, then either 12 inline
 ;; data bytes (length <= 12) or a 4-byte prefix followed by an 8-byte
@@ -577,6 +747,13 @@
     11 decode-double
     12 decode-timestamp
     13 decode-date
+    14 decode-time
+    20 decode-timestamp-s
+    21 decode-timestamp-ms
+    22 decode-timestamp-ns
+    27 decode-uuid
+    31 decode-timestamp-tz
+    39 decode-time-ns
     17 decode-varchar
     18 decode-blob
     19 (decimal-decoder result-ptr column)

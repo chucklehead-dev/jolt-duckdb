@@ -78,6 +78,38 @@
        (require! "duckdb/temporal/timestamp" timestamp (:ts row))
        (require! "duckdb/decimal/exact" decimal (:n row))))))
 
+(defn- extended-temporal-uuid-roundtrips! []
+  (run-property!
+   "duckdb/extended-temporal-uuid-roundtrips"
+   {:test-cases 28}
+   (fn [_]
+     (let [epoch-second (h/draw! (g/integer -2208988800 4102444800))
+           nanos (h/draw! (g/integer 0 999999999))
+           nanos-of-day (h/draw! (g/integer 0 86399999999999))
+           uuid (java.util.UUID/fromString (h/draw! (g/uuid)))
+           second-value (java.time.LocalDateTime/ofEpochSecond
+                         epoch-second 0 java.time.ZoneOffset/UTC)
+           millis-value (java.time.LocalDateTime/ofEpochSecond
+                         epoch-second (* (quot nanos 1000000) 1000000)
+                         java.time.ZoneOffset/UTC)
+           nanos-value (java.time.LocalDateTime/ofEpochSecond
+                        epoch-second nanos java.time.ZoneOffset/UTC)
+           time-value (java.time.LocalTime/ofNanoOfDay nanos-of-day)
+           instant (java.time.Instant/ofEpochSecond
+                    epoch-second (* (quot nanos 1000) 1000))
+           sql (str "select ? tm, ? id, ? ts_tz, "
+                    "cast('" second-value "' as TIMESTAMP_S) ts_s, "
+                    "cast('" millis-value "' as TIMESTAMP_MS) ts_ms, "
+                    "cast('" nanos-value "' as TIMESTAMP_NS) ts_ns")
+           row (with-open [conn (jdbc/connection "duckdb::memory:")]
+                 (jdbc/fetch-one conn [sql time-value uuid instant]))]
+       (require! "duckdb/time-ns/exact" time-value (:tm row))
+       (require! "duckdb/uuid/exact" uuid (:id row))
+       (require! "duckdb/timestamp-tz/instant" instant (:ts_tz row))
+       (require! "duckdb/timestamp-s/exact" second-value (:ts_s row))
+       (require! "duckdb/timestamp-ms/exact" millis-value (:ts_ms row))
+       (require! "duckdb/timestamp-ns/exact" nanos-value (:ts_ns row))))))
+
 (defn- decimal-boundary-roundtrips! []
   (run-property!
    "duckdb/decimal-boundary-roundtrips"
@@ -192,6 +224,7 @@
   (println "DuckDB Hegel properties")
   (scalar-roundtrips!)
   (temporal-decimal-roundtrips!)
+  (extended-temporal-uuid-roundtrips!)
   (decimal-boundary-roundtrips!)
   (hugeint-boundary-roundtrips!)
   (multi-chunk-roundtrips!)
