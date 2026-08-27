@@ -1,0 +1,125 @@
+(ns jdbc.duckdb-property-test
+  (:require [clojure.string :as str]
+            [hegel.core :as h]
+            [hegel.generator :as g]
+            [hegel.stateful :as hs]
+            [jdbc.core :as jdbc]
+            [jdbc.duckdb]))
+
+(def ^:private base-options
+  {:database ""
+   :derandomize? true
+   :verbosity :quiet})
+
+(defn- fail! [origin message data]
+  (throw (ex-info message (assoc data :hegel/origin origin))))
+
+(defn- require! [origin expected actual]
+  (when-not (= expected actual)
+    (fail! origin "property assertion failed"
+           {:expected expected :actual actual})))
+
+(defn- throws? [f]
+  (try (f) false (catch Throwable _ true)))
+
+(defn- run-property! [name options body]
+  (let [seed (System/getenv "HEGEL_SEED")
+        options (cond-> (merge base-options {:name name} options)
+                  (seq seed) (assoc :seed (parse-long seed)))
+        result (h/run-test! options body)]
+    (println "  hegel" name "seed" (:seed result)
+             "valid" (:valid-test-cases result))
+    (when-not (and (:passed? result) (not (:flaky? result)))
+      (throw (ex-info (str "Hegel property failed: " name) result)))
+    result))
+
+(defn- scalar-roundtrips! []
+  (run-property!
+   "duckdb/scalar-roundtrips"
+   {:test-cases 28}
+   (fn [_]
+     (let [i (h/draw! (g/integer))
+           b (h/draw! (g/boolean))
+           d (h/draw! (g/double {:min -1000000.0 :max 1000000.0
+                                 :nan? false :infinity? false}))
+           s (h/draw! (g/string {:max-size 48
+                                 :alphabet "abcXYZ09 ?'\\\"-_/lambda-λ😀"}))
+           payload (h/draw! (g/bytes {:max-size 72}))]
+       (with-open [conn (jdbc/connection "duckdb::memory:")]
+         (let [row (jdbc/fetch-one
+                    conn
+                    ["select ?::BIGINT i, ?::BOOLEAN b, ?::DOUBLE d, ?::VARCHAR s, ?::BLOB payload, ?::VARCHAR n"
+                     i b d s payload nil])]
+           (require! "duckdb/scalar/integer" i (:i row))
+           (require! "duckdb/scalar/boolean" b (:b row))
+           (require! "duckdb/scalar/double" d (:d row))
+           (require! "duckdb/scalar/string" s (:s row))
+           (require! "duckdb/scalar/binary" (vec payload) (vec (:payload row)))
+           (require! "duckdb/scalar/null" nil (:n row))))))))
+
+(defn- temporal-decimal-roundtrips! []
+  (run-property!
+   "duckdb/temporal-decimal-roundtrips"
+   {:test-cases 24}
+   (fn [_]
+     (let [epoch-day (h/draw! (g/integer -50000 50000))
+           epoch-second (h/draw! (g/integer -2208988800 4102444800))
+           micros (h/draw! (g/integer 0 999999))
+           unscaled (h/draw! (g/integer -999999999999 999999999999))
+           scale (h/draw! (g/integer 0 6))
+           date (java.time.LocalDate/ofEpochDay epoch-day)
+           timestamp (java.time.LocalDateTime/ofEpochSecond
+                      epoch-second (* micros 1000) java.time.ZoneOffset/UTC)
+           decimal (java.math.BigDecimal/valueOf unscaled scale)
+           timestamp-sql (str/replace (str timestamp) "T" " ")
+           query (str "select date '" date "' d, timestamp '" timestamp-sql
+                      "' ts, " decimal "::decimal(18," scale ") n")
+           row (with-open [conn (jdbc/connection "duckdb::memory:")]
+                 (jdbc/fetch-one conn query))]
+       (require! "duckdb/temporal/date" date (:d row))
+       (require! "duckdb/temporal/timestamp" timestamp (:ts row))
+       (require! "duckdb/decimal/exact" decimal (:n row))))))
+
+(defn- lifecycle-swarm! []
+  (run-property!
+   "duckdb/lifecycle-swarm"
+   {:test-cases 10 :stateful-step-count 12}
+   (fn [_]
+     (let [conn (jdbc/connection "duckdb::memory:")]
+       (try
+         (hs/run!
+          {:initial-state {:conn conn :closed? false}
+           :rules
+           [(hs/rule
+             :query
+             (fn [{:keys [conn closed?] :as state}]
+               (if closed?
+                 (require! "duckdb/lifecycle/query-after-close" true
+                           (throws? #(jdbc/fetch conn "select 1")))
+                 (require! "duckdb/lifecycle/query-open" 1
+                           (:n (jdbc/fetch-one conn "select 1 n"))))
+               state))
+            (hs/rule
+             :close
+             (fn [{:keys [conn] :as state}]
+               (.close conn)
+               (assoc state :closed? true)))
+            (hs/rule
+             :idempotent-close
+             (fn [{:keys [conn] :as state}]
+               (.close conn)
+               (.close conn)
+               (assoc state :closed? true)))]
+           :invariants
+           [(hs/invariant :state-shape #(boolean? (:closed? %)))]})
+         (.close conn)
+         (require! "duckdb/lifecycle/mandatory-use-after-close" true
+                   (throws? #(jdbc/fetch conn "select 1")))
+         (finally
+           (.close conn)))))))
+
+(defn run-properties! []
+  (println "DuckDB Hegel properties")
+  (scalar-roundtrips!)
+  (temporal-decimal-roundtrips!)
+  (lifecycle-swarm!))

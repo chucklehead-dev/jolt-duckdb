@@ -3,6 +3,7 @@
             [honey.sql :as sql]
             [jdbc.core :as jdbc]
             [jdbc.duckdb]
+            [jdbc.duckdb-property-test :as property]
             [jdbc.proto :as proto]))
 
 (def failures (atom 0))
@@ -63,5 +64,6 @@
     (.close conn) (.close conn)
     (check "idempotent close and use-after-close" true
            (throws? #(jdbc/fetch conn "select 1"))))
+  (property/run-properties!)
   (if (zero? @failures) (println "all checks passed")
       (throw (ex-info (str @failures " checks failed") {:failures @failures}))))
