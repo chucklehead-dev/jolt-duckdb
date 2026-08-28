@@ -19,7 +19,9 @@ Add the library to `deps.edn`, pinning the exact commit you intend to deploy:
   (jdbc/fetch conn ["select ? as answer" 42]))
 ```
 
-SQL vectors produced by HoneySQL work unchanged. The initial decoder supports
+SQL vectors produced by HoneySQL work unchanged; HoneySQL is a test-only
+dependency because the driver accepts the neutral JDBC vector shape rather than
+calling HoneySQL itself. The initial decoder supports
 booleans, signed integers through HUGEINT, the complete UTINYINT, USMALLINT,
 UINTEGER, UBIGINT, and UHUGEINT domains, FLOAT/DOUBLE, exact DECIMAL values,
 DATE as `java.time.LocalDate`, TIME/TIME_NS as `java.time.LocalTime`, UUID as

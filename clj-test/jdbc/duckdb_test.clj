@@ -1,6 +1,7 @@
 (ns jdbc.duckdb-test
   (:require [db.jdbc]
             [db.export :as export]
+            [db.driver :as driver]
             [db.jdbc-shim :as shim]
             [clojure.string :as str]
             [honey.sql :as sql]
@@ -540,6 +541,10 @@
   (with-open [conn (jdbc/connection "duckdb::memory:")]
     (check "product metadata" "DuckDB"
            (.getDatabaseProductName (.getMetaData (proto/connection conn))))
+    (check "descriptor publishes serialized handle access"
+           :serialized
+           (get-in (driver/driver-descriptor duckdb/duckdb-driver)
+                   [:constraints :handle-concurrency]))
     (check "DDL count" 0 (jdbc/execute! conn "create table item (id bigint, name varchar, payload blob)"))
     (check "typed parameters and insert count" 1
            (jdbc/execute! conn ["insert into item values (?, ?, ?)" 1 "one" (byte-array [0 -1 2])]))

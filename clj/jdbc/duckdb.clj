@@ -44,7 +44,8 @@
        :product-name "DuckDB"
        :capabilities {:transactions :flat :generated-keys :none
                       :query-bytes query-bytes-capability}
-       :constraints {:active-storage-paths :multiple}
+       :constraints {:active-storage-paths :multiple
+                     :handle-concurrency :serialized}
        :schema-sql nil})
     (open-handle [_ spec] (native/open! (spec-path spec)))
     (close-handle [_ handle] (native/close! handle))
