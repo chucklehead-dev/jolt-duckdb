@@ -1002,9 +1002,9 @@
   (str "'" (str/replace (str value) "'" "''") "'"))
 
 (defn- create-export-staging! []
-  ;; libc mkdtemp creates the directory and its 0700 mode atomically. Jolt
-  ;; v0.7.27's Files shim performs mkdir then chmod, leaving a permission window
-  ;; that is not sufficient for a :private-temp-file capability.
+  ;; The Jolt Files provider passes the requested mode to mkdir(2), matching the
+  ;; JVM's atomic initial-attribute contract.  Keep that runtime responsibility
+  ;; out of the DuckDB adapter rather than maintaining a private mkdtemp binding.
   (let [directory (posix/atomic-private-directory)]
     (try
       {:directory directory :file (.resolve directory "result.parquet")}

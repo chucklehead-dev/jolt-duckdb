@@ -106,11 +106,11 @@
     (try
       (doseq [thread threads] (.start thread))
       (doseq [thread threads] (.join thread))
-      (check "concurrent mkdtemp calls all succeed" 0 (count @errors))
-      (check "concurrent mkdtemp paths are unique" 12
+      (check "concurrent private directory creates all succeed" 0 (count @errors))
+      (check "concurrent private directory paths are unique" 12
              (count (distinct (map str @directories))))
       (when-let [directory (first @directories)]
-        (check "mkdtemp directory has exact owner-only permissions"
+        (check "private directory has exact owner-only permissions"
                #{"OWNER_READ" "OWNER_WRITE" "OWNER_EXECUTE"}
                (set (map str
                          (java.nio.file.Files/getPosixFilePermissions

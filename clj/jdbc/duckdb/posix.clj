@@ -2,9 +2,10 @@
   "Small POSIX staging boundary for DuckDB's file-only Parquet COPY API.
 
   The supported DuckDB native targets are Linux and macOS on amd64/arm64. This
-  namespace keeps private paths out of errors, creates directories atomically
-  with mode 0700, and reads an already-open regular file without following a
-  symlink or allocating beyond the caller's byte cap."
+  namespace keeps private paths out of errors and reads an already-open regular
+  file without following a symlink or allocating beyond the caller's byte cap.
+  Private directory creation uses java.nio.file.Files so its atomic permission
+  contract belongs to the runtime rather than to this driver."
   (:require [clojure.string :as str]
             [jolt.ffi :as ffi]))
 
@@ -12,7 +13,6 @@
 ;; by jdbc.duckdb.native from the explicitly selected library path.
 (ffi/load-library)
 
-(ffi/defcfn c-mkdtemp "mkdtemp" [:pointer] :pointer :blocking)
 (ffi/defcfn c-open "open" [:pointer :int] :int :blocking)
 (ffi/defcfn c-fstat-linux "fstat" [:int :pointer] :int :blocking)
 ;; Apple headers apply __DARWIN_INODE64(fstat) at C preprocessing time. Direct
@@ -82,25 +82,17 @@
   ;; allocation, cleanup, formatting, or any other native boundary.
   (throw (posix-error operation (ffi/errno) data)))
 
-(defn- temp-root []
-  (let [value (System/getProperty "java.io.tmpdir")]
-    (when (str/blank? value)
-      (throw (ex-info "DuckDB private staging has no temporary directory"
-                      {:jdbc/sql-error true :type ::missing-temp-root})))
-    (if (str/ends-with? value "/") value (str value "/"))))
-
 (defn atomic-private-directory
-  "Atomically create and return a unique mode-0700 directory Path."
+  "Create and return a unique, atomically mode-0700 directory Path."
   []
   (target-descriptor)
-  (ffi/with-c-string [template (str (temp-root) "jolt-duckdb-export-XXXXXX")]
-    (let [result (c-mkdtemp template)]
-      (when (ffi/null? result)
-        (failed! :mkdtemp {:target :directory}))
-      ;; mkdtemp mutates the caller-owned template. Copy it before the scoped
-      ;; pointer is released.
-      (java.nio.file.Paths/get (ffi/ptr->string result)
-                               (make-array String 0)))))
+  (let [permissions
+        (java.nio.file.attribute.PosixFilePermissions/fromString "rwx------")
+        attribute
+        (java.nio.file.attribute.PosixFilePermissions/asFileAttribute permissions)]
+    (java.nio.file.Files/createTempDirectory
+     "jolt-duckdb-export-"
+     (into-array java.nio.file.attribute.FileAttribute [attribute]))))
 
 (defn- open-no-follow! [path]
   (let [{:keys [open-flags]} (target-descriptor)]

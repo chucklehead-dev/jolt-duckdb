@@ -90,9 +90,10 @@ Parquet only:
 
 The query must be a single balanced `SELECT` or `WITH` form. It is nested below
 a generated outer row limit while its positional parameters remain bound. COPY
-stages to a libc `mkdtemp` directory because DuckDB does not bind its output
-path. The directory and its `0700` mode are created atomically; only the adapter
-generates and quotes the fixed private file literal. After COPY, the adapter
+stages to a private `Files/createTempDirectory` because DuckDB does not bind its
+output path. Jolt creates the directory and its `0700` mode in one `mkdir(2)`;
+only the adapter generates and quotes the fixed private file literal. After
+COPY, the adapter
 opens that file with `O_NOFOLLOW`, verifies the opened descriptor is a regular
 file, rejects its size before allocation, performs bounded short-read/EINTR
 handling, proves EOF with one extra-byte read, and verifies the descriptor size
@@ -102,7 +103,12 @@ both paths have been attempted. No path is accepted, returned, or retained in
 public error diagnostics. The capability advertises
 `:staging :private-temp-file` so hosts can account for that implementation
 choice. This staging path supports the same published Linux/macOS amd64/arm64
-targets as the native driver and remains compatible with Jolt v0.7.27.
+targets as the native driver.
+
+The NIO staging implementation currently requires Jolt commit `c666a2d0` or a
+later release containing that change. Stock Jolt v0.7.28 still creates the
+directory before applying its mode; use this repository's `main` branch (which
+retains the `mkdtemp` boundary) with that runtime.
 
 ## Development
 
