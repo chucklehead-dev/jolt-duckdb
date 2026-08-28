@@ -1,12 +1,16 @@
 (ns jdbc.duckdb-test
   (:require [db.jdbc]
+            [db.export :as export]
             [db.jdbc-shim :as shim]
+            [clojure.string :as str]
             [honey.sql :as sql]
             [jdbc.core :as jdbc]
-            [jdbc.duckdb]
+            [jdbc.duckdb :as duckdb]
             [jdbc.duckdb.native :as native]
+            [jdbc.duckdb.posix :as posix]
             [jdbc.duckdb-property-test :as property]
-            [jdbc.proto :as proto]))
+            [jdbc.proto :as proto]
+            [jolt.ffi :as ffi]))
 
 (def failures (atom 0))
 (defn- check [label expected actual]
@@ -14,13 +18,516 @@
       (do (swap! failures inc)
           (println "  FAIL" label "- expected" (pr-str expected) "got" (pr-str actual)))))
 (defn- throws? [f] (try (f) false (catch Throwable _ true)))
+(defn- thrown [f] (try (f) nil (catch Throwable t t)))
 (defn- thrown-data [f]
   (try (f) nil (catch Throwable t (ex-data t))))
+
+(defn- thrown-cause-data [f]
+  (try (f) nil (catch Throwable t (some-> t ex-cause ex-data))))
 
 (defn- private-native-var [symbol]
   (or (ns-resolve 'jdbc.duckdb.native symbol)
       (throw (ex-info (str "missing private DuckDB binding var: " symbol)
                       {:symbol symbol}))))
+
+(defn- private-posix-var [symbol]
+  (or (ns-resolve 'jdbc.duckdb.posix symbol)
+      (throw (ex-info (str "missing private DuckDB POSIX var: " symbol)
+                      {:symbol symbol}))))
+
+(def expected-query-bytes-capability
+  {:version 1
+   :formats {:parquet {:content-type "application/vnd.apache.parquet"
+                       :extension "parquet"}}
+   :limits {:max-rows 100000 :max-bytes 67108864
+            :default-max-rows 100000 :default-max-bytes 16777216}
+   :staging :private-temp-file})
+
+(defn- throwable-text [error]
+  (loop [current error parts []]
+    (if current
+      (recur (ex-cause current)
+             (conj parts (str (ex-message current) " " (pr-str (ex-data current)))))
+      (str/join "\n" parts))))
+
+(defn- bytes-prefix [bytes length]
+  (apply str (map #(char (bit-and % 255)) (take length bytes))))
+
+(defn- bytes-suffix [bytes length]
+  (apply str (map #(char (bit-and % 255)) (take-last length bytes))))
+
+(defn- path-exists? [path]
+  (java.nio.file.Files/exists path (make-array java.nio.file.LinkOption 0)))
+
+(defn- read-parquet-bytes [conn bytes sql]
+  (let [directory (java.nio.file.Files/createTempDirectory
+                   "jolt-duckdb-reader-"
+                   (make-array java.nio.file.attribute.FileAttribute 0))
+        file (.resolve directory "result.parquet")]
+    (try
+      (java.nio.file.Files/write file bytes
+                                 (make-array java.nio.file.OpenOption 0))
+      (jdbc/fetch conn [sql (str file)])
+      (finally
+        (java.nio.file.Files/deleteIfExists file)
+        (java.nio.file.Files/deleteIfExists directory)))))
+
+(defn- write-bytes! [path bytes]
+  (java.nio.file.Files/write path bytes (make-array java.nio.file.OpenOption 0)))
+
+(defn- append-bytes! [path bytes]
+  (java.nio.file.Files/write
+   path bytes
+   (into-array java.nio.file.OpenOption
+               [java.nio.file.StandardOpenOption/APPEND])))
+
+(defn- run-posix-staging-checks! []
+  (println "DuckDB secure POSIX staging")
+  (check "published target flags and stat offsets are exact ABI facts"
+         {[:linux "amd64"] {:fstat :linux :open-flags 657408
+                             :mode-type :uint32 :mode-offset 24 :size-offset 48}
+          [:linux "arm64"] {:fstat :linux :open-flags 657408
+                             :mode-type :uint32 :mode-offset 16 :size-offset 48}
+          [:darwin "amd64"] {:fstat :darwin-inode64 :open-flags 16777476
+                              :mode-type :uint16 :mode-offset 4 :size-offset 96}
+          [:darwin "arm64"] {:fstat :darwin-inode64 :open-flags 16777476
+                              :mode-type :uint16 :mode-offset 4 :size-offset 96}}
+         @(private-posix-var 'targets))
+  (let [directories (atom [])
+        errors (atom [])
+        threads
+        (mapv
+         (fn [_]
+           (Thread.
+            #(try (swap! directories conj (posix/atomic-private-directory))
+                  (catch Throwable error (swap! errors conj error)))))
+         (range 12))]
+    (try
+      (doseq [thread threads] (.start thread))
+      (doseq [thread threads] (.join thread))
+      (check "concurrent mkdtemp calls all succeed" 0 (count @errors))
+      (check "concurrent mkdtemp paths are unique" 12
+             (count (distinct (map str @directories))))
+      (when-let [directory (first @directories)]
+        (check "mkdtemp directory has exact owner-only permissions"
+               #{"OWNER_READ" "OWNER_WRITE" "OWNER_EXECUTE"}
+               (set (map str
+                         (java.nio.file.Files/getPosixFilePermissions
+                          directory
+                          (make-array java.nio.file.LinkOption 0))))))
+      (finally
+        (doseq [directory @directories]
+          (java.nio.file.Files/deleteIfExists directory)))))
+
+  (let [directory (posix/atomic-private-directory)
+        file (.resolve directory "bounded.bin")
+        read-var (private-posix-var 'read-exact-and-eof!)
+        original-read @read-var
+        allocated? (atom false)]
+    (try
+      (write-bytes! file (byte-array [1 2 3]))
+      (check "descriptor reader accepts a file exactly at its cap"
+             [1 2 3]
+             (vec (posix/read-regular-file-bounded file 3)))
+      (let [error
+            (with-redefs-fn
+              {read-var (fn [& args]
+                          (reset! allocated? true)
+                          (apply original-read args))}
+              #(thrown (fn [] (posix/read-regular-file-bounded file 2))))]
+        (check "descriptor fstat rejects cap-plus-one before output allocation"
+               ::posix/byte-limit (:type (ex-data error)))
+        (check "oversize descriptor never reaches the byte-array reader"
+               false @allocated?))
+      (finally
+        (java.nio.file.Files/deleteIfExists file)
+        (java.nio.file.Files/deleteIfExists directory))))
+
+  (let [directory (posix/atomic-private-directory)
+        external-directory (posix/atomic-private-directory)
+        link (.resolve directory "result.parquet")
+        target (.resolve external-directory "target.parquet")]
+    (try
+      (write-bytes! target (byte-array [80 65 82 49]))
+      (java.nio.file.Files/createSymbolicLink
+       link target (make-array java.nio.file.attribute.FileAttribute 0))
+      (let [error (thrown #(posix/read-regular-file-bounded link 1024))]
+        (check "O_NOFOLLOW rejects an actual staged symlink"
+               :open (:operation (ex-data error)))
+        (check "symlink rejection exposes no private pathname"
+               false (or (str/includes? (throwable-text error) (str link))
+                         (str/includes? (throwable-text error) (str target)))))
+      (check "symlink rejection never changes its target" [80 65 82 49]
+             (vec (java.nio.file.Files/readAllBytes target)))
+      (finally
+        (java.nio.file.Files/deleteIfExists link)
+        (java.nio.file.Files/deleteIfExists target)
+        (java.nio.file.Files/deleteIfExists directory)
+        (java.nio.file.Files/deleteIfExists external-directory))))
+
+  (let [directory (posix/atomic-private-directory)
+        file (.resolve directory "growing.bin")
+        read-var (private-posix-var 'read-exact-and-eof!)
+        original-read @read-var]
+    (try
+      (write-bytes! file (byte-array [1 2 3]))
+      (let [error
+            (with-redefs-fn
+              {read-var (fn [fd expected]
+                          (append-bytes! file (byte-array [4]))
+                          (original-read fd expected))}
+              #(thrown (fn [] (posix/read-regular-file-bounded file 4))))]
+        (check "post-fstat growth is detected by the bounded EOF proof"
+               ::posix/file-changed (:type (ex-data error))))
+      (finally
+        (java.nio.file.Files/deleteIfExists file)
+        (java.nio.file.Files/deleteIfExists directory))))
+
+  (let [directory (posix/atomic-private-directory)
+        file (.resolve directory "short-read.bin")
+        read-var (private-posix-var 'c-read)
+        original-read @read-var
+        original-errno ffi/errno
+        calls (atom 0)]
+    (try
+      (write-bytes! file (byte-array [5 6 7]))
+      (let [bytes
+            (with-redefs-fn
+              {read-var (fn [fd buffer length]
+                          (let [call (swap! calls inc)]
+                            (if (= call 1)
+                              -1
+                              (original-read fd buffer (min 1 length)))))
+               #'ffi/errno (fn [] (if (= 1 @calls) 4 (original-errno)))}
+              #(posix/read-regular-file-bounded file 3))]
+        (check "descriptor reader retries EINTR and tolerates short reads"
+               [5 6 7] (vec bytes)))
+      (finally
+        (java.nio.file.Files/deleteIfExists file)
+        (java.nio.file.Files/deleteIfExists directory))))
+
+  (let [directory (posix/atomic-private-directory)
+        file (.resolve directory "close.bin")
+        close-var (private-posix-var 'c-close)
+        original-close @close-var
+        original-errno ffi/errno
+        closes (atom 0)]
+    (try
+      (write-bytes! file (byte-array [9]))
+      (let [error
+            (with-redefs-fn
+              {close-var (fn [fd]
+                           (swap! closes inc)
+                           (original-close fd)
+                           -1)
+               #'ffi/errno (fn [] 4)}
+              #(thrown (fn [] (posix/read-regular-file-bounded file 1))))]
+        (check "descriptor close failure is surfaced" ::posix/close-failed
+               (:type (ex-data error)))
+        (check "descriptor close is never retried after EINTR" 1 @closes))
+      (finally
+        ;; The injected close wrapper called the real close before reporting its
+        ;; synthetic EINTR, so only filesystem cleanup remains.
+        (java.nio.file.Files/deleteIfExists file)
+        (java.nio.file.Files/deleteIfExists directory)))))
+
+(defn- run-query-bytes-checks! []
+  (println "DuckDB bounded Parquet queries")
+  (check "public capability has exact format, staging, defaults, and limits"
+         expected-query-bytes-capability duckdb/query-bytes-capability)
+  (check "descriptor advertises the exact neutral query-bytes capability"
+         expected-query-bytes-capability
+         (export/query-bytes-capability duckdb/duckdb-driver))
+  (check "advertising driver implements QueryBytesDriver" true
+         (satisfies? export/QueryBytesDriver duckdb/duckdb-driver))
+  (with-open [conn (jdbc/connection "duckdb::memory:")]
+    (let [result (export/query-bytes
+                  conn
+                  ["select ?::BIGINT AS id, ?::VARCHAR AS label union all select 2, 'two' order by id"
+                   1 "one"]
+                  {:format :parquet :max-rows 10 :max-bytes 1048576})]
+      (check "Parquet result has exact neutral keys"
+             #{:format :content-type :extension :byte-count :bytes}
+             (set (keys result)))
+      (check "Parquet metadata is descriptor-owned"
+             {:format :parquet :content-type "application/vnd.apache.parquet"
+              :extension "parquet"}
+             (select-keys result [:format :content-type :extension]))
+      (check "Parquet bytes have file framing" ["PAR1" "PAR1"]
+             [(bytes-prefix (:bytes result) 4)
+              (bytes-suffix (:bytes result) 4)])
+      (check "DuckDB independently reads exported positional parameters"
+             [{:id 1 :label "one"} {:id 2 :label "two"}]
+             (read-parquet-bytes
+              conn (:bytes result)
+              "select id, label from read_parquet(?) order by id")))
+
+    (let [compat (duckdb/query-bytes conn "select 3 AS n" {:format :parquet})]
+      (check "compatibility wrapper returns the same exact neutral envelope"
+             #{:format :content-type :extension :byte-count :bytes}
+             (set (keys compat))))
+
+    (let [error (thrown #(export/query-bytes
+                          conn "select 1" {:format :parquet :unknown true}))]
+      (check "neutral option rejection is a SQLException" true
+             (instance? java.sql.SQLException error))
+      (check "neutral option rejection preserves SPI cause data" true
+             (:db.export/query-bytes (some-> error ex-cause ex-data))))
+
+    (check "over-hard row cap rejects before driver execution" true
+           (throws? #(export/query-bytes
+                      conn "select 1"
+                      {:format :parquet
+                       :max-rows (inc duckdb/max-encoded-result-rows)})))
+    (check "over-hard byte cap rejects before driver execution" true
+           (throws? #(export/query-bytes
+                      conn "select 1"
+                      {:format :parquet
+                       :max-bytes (inc duckdb/max-encoded-result-bytes)})))
+
+    (let [bounded (duckdb/query-bytes
+                   conn ["select i, ?::VARCHAR AS marker from range(5) t(i) order by i"
+                         "bound"]
+                   {:format :parquet :max-rows 2 :max-bytes 1048576})]
+      (check "generated outer LIMIT bounds physical rows"
+             [{:i 0 :marker "bound"} {:i 1 :marker "bound"}]
+             (read-parquet-bytes
+              conn (:bytes bounded)
+              "select i, marker from read_parquet(?) order by i")))
+
+    (check "WITH SELECT is accepted" "PAR1"
+           (bytes-prefix
+            (:bytes (duckdb/query-bytes
+                     conn "with answer as (select 42 n) select n from answer"
+                     {:format :parquet})) 4))
+    (check "HoneySQL formatted SELECT exports unchanged" "PAR1"
+           (bytes-prefix
+            (:bytes (duckdb/query-bytes
+                     conn (sql/format {:select [[1 :one]]})
+                     {:format :parquet})) 4))
+    (check "public export options cannot contain a path" true
+           (throws? #(duckdb/query-bytes conn "select 1"
+                                         {:format :parquet
+                                          :path "/tmp/not-accepted"})))
+    (check "semicolon inside a quoted value is accepted" "PAR1"
+           (bytes-prefix
+            (:bytes (duckdb/query-bytes conn "select ';' AS marker"
+                                        {:format :parquet})) 4))
+    (check "DDL cannot occupy the bounded SELECT subquery" true
+           (throws? #(duckdb/query-bytes conn "create table escaped (n bigint)"
+                                         {:format :parquet})))
+    (check "unbalanced SQL cannot escape the generated subquery" true
+           (throws? #(duckdb/query-bytes
+                      conn "select 1) escaped; create table escaped(n bigint); select * from ("
+                      {:format :parquet})))
+    (check "rejected SQL created no table" 0
+           (:n (jdbc/fetch-one
+                conn
+                "select count(*) n from information_schema.tables where table_name='escaped'")))
+
+    (jdbc/execute! conn "create table export_tx (id bigint)")
+    (let [encoded (atom nil)]
+      (try
+        (jdbc/atomic conn
+          (jdbc/execute! conn "insert into export_tx values (7)")
+          (reset! encoded
+                  (duckdb/query-bytes conn "select id from export_tx"
+                                      {:format :parquet}))
+          (throw (ex-info "rollback export transaction" {})))
+        (catch Throwable _ nil))
+      (check "export observes the ordinary connection transaction"
+             [{:id 7}]
+             (read-parquet-bytes conn (:bytes @encoded)
+                                 "select id from read_parquet(?)"))
+      (check "export does not interfere with caller rollback" 0
+             (:n (jdbc/fetch-one conn "select count(*) n from export_tx"))))
+
+    (let [handle (:handle (shim/driver-context (proto/connection conn) :duckdb))
+          create-var (private-native-var 'create-export-staging!)
+          original-create @create-var
+          staging (atom nil)
+          error-data
+          (with-redefs-fn
+            {create-var (fn [] (let [value (original-create)]
+                                 (reset! staging value) value))}
+            #(thrown-data
+              (fn [] (native/query-parquet-bytes
+                      handle "select error('injected COPY failure') AS n" []
+                      {:format :parquet :max-rows 1 :max-bytes 1048576}))))]
+      (check "real DuckDB COPY failure remains structured"
+             :jdbc.duckdb.native/export-copy-failed (:type error-data))
+      (check "COPY failure deletes its private output path" false
+             (path-exists? (:file @staging)))
+      (check "COPY failure deletes its private directory" false
+             (path-exists? (:directory @staging)))
+      (check "connection remains usable after COPY failure" 9
+             (:n (jdbc/fetch-one conn "select 9 n"))))
+
+    (let [directory (java.nio.file.Files/createTempDirectory
+                     "jolt-duckdb-'quote-"
+                     (make-array java.nio.file.attribute.FileAttribute 0))
+          file (.resolve directory "result.parquet")
+          create-var (private-native-var 'create-export-staging!)]
+      (try
+        (let [result
+              (with-redefs-fn
+                {create-var (fn [] {:directory directory :file file})}
+                #(duckdb/query-bytes conn "select 11 AS n" {:format :parquet}))]
+          (check "generated apostrophe-bearing path is quoted safely" "PAR1"
+                 (bytes-prefix (:bytes result) 4))
+          (check "quoted-path export cleans its generated file" false
+                 (path-exists? file))
+          (check "quoted-path export cleans its generated directory" false
+                 (path-exists? directory)))
+        (finally
+          (java.nio.file.Files/deleteIfExists file)
+          (java.nio.file.Files/deleteIfExists directory))))
+
+    (let [create-var (private-native-var 'create-export-staging!)
+          original-create @create-var
+          staging (atom nil)
+          error
+          (with-redefs-fn
+            {create-var (fn [] (let [value (original-create)]
+                                 (reset! staging value) value))}
+            #(thrown
+              (fn [] (duckdb/query-bytes
+                      conn "select error('redacted COPY failure') AS n"
+                      {:format :parquet}))))
+          text (throwable-text error)]
+      (check "public COPY error is a SQLException" true
+             (instance? java.sql.SQLException error))
+      (check "COPY diagnostics redact the generated directory" false
+             (str/includes? text (str (:directory @staging))))
+      (check "COPY diagnostics redact the generated file" false
+             (str/includes? text (str (:file @staging)))))
+
+    (let [create-var (private-native-var 'create-export-staging!)
+          read-var #'posix/read-regular-file-bounded
+          original-create @create-var
+          staging (atom nil)
+          read? (atom false)
+          error
+          (with-redefs-fn
+            {create-var (fn [] (let [value (original-create)]
+                                 (reset! staging value) value))
+             read-var (fn [_ maximum]
+                        (reset! read? true)
+                        (throw (ex-info "injected bounded reader rejection"
+                                        {:jdbc/sql-error true
+                                         :type ::posix/byte-limit
+                                         :actual-bytes (inc maximum)
+                                         :maximum-bytes maximum})))}
+            #(thrown-cause-data
+              (fn [] (duckdb/query-bytes conn "select 1"
+                                         {:format :parquet :max-bytes 1048576}))))]
+      (check "descriptor byte rejection remains structured"
+             ::posix/byte-limit (:type error))
+      (check "staged export reaches the bounded descriptor reader" true @read?)
+      (check "oversize failure deletes its private file" false
+             (path-exists? (:file @staging)))
+      (check "oversize failure deletes its private directory" false
+             (path-exists? (:directory @staging))))
+
+    (let [create-var (private-native-var 'create-export-staging!)
+          read-var #'posix/read-regular-file-bounded
+          original-create @create-var
+          staging (atom nil)]
+      (with-redefs-fn
+        {create-var (fn [] (let [value (original-create)]
+                             (reset! staging value) value))
+         read-var (fn [& _] (throw (ex-info "injected read failure" {})))}
+        #(check "read failure is surfaced" true
+                (throws? (fn [] (duckdb/query-bytes
+                                 conn "select 1" {:format :parquet})))))
+      (check "read failure deletes its private file" false
+             (path-exists? (:file @staging)))
+      (check "read failure deletes its private directory" false
+             (path-exists? (:directory @staging))))
+
+    (let [create-var (private-native-var 'create-export-staging!)
+          delete-var (private-native-var 'delete-staged-path!)
+          read-var #'posix/read-regular-file-bounded
+          original-create @create-var
+          original-delete @delete-var
+          staging (atom nil)
+          deleted (atom [])
+          error
+          (with-redefs-fn
+            {create-var (fn [] (let [value (original-create)]
+                                 (reset! staging value) value))
+             read-var (fn [& _]
+                        (throw (ex-info "injected primary read failure"
+                                        {:jdbc/sql-error true
+                                         :type ::posix/io-failed
+                                         :operation :read})))
+             delete-var (fn [path]
+                          (swap! deleted conj path)
+                          (throw (ex-info (str "injected delete failure " path)
+                                          {:path (str path)})))}
+            #(thrown
+              (fn [] (duckdb/query-bytes
+                      conn "select 1" {:format :parquet}))))
+          error-data (some-> error ex-cause ex-data)]
+      (try
+        (check "public primary plus dual cleanup failure is a SQLException"
+               true (instance? java.sql.SQLException error))
+        (check "primary plus dual cleanup failure is surfaced"
+               :jdbc.duckdb.native/export-cleanup-failed (:type error-data))
+        (check "dual cleanup failure retains the safe primary type"
+               ::posix/io-failed (:primary-type error-data))
+        (check "cleanup attempts file and directory after real delete failures"
+               [:file :directory]
+               (mapv :target (:cleanup-errors error-data)))
+        (check "both non-deleting cleanup failures were actually attempted" 2
+               (count @deleted))
+        (let [diagnostic (throwable-text error)]
+          (check "dual cleanup diagnostics redact the generated directory" false
+                 (str/includes? diagnostic (str (:directory @staging))))
+          (check "dual cleanup diagnostics redact the generated file" false
+                 (str/includes? diagnostic (str (:file @staging)))))
+        (finally
+          (original-delete (:file @staging))
+          (original-delete (:directory @staging)))))))
+
+(defn- run-export-close-lock-check! []
+  (let [conn (jdbc/connection "duckdb::memory:")
+        execute-var (private-native-var 'execute-export-copy!)
+        original-execute @execute-var
+        entered (promise)
+        release (promise)
+        export-done (promise)
+        close-done (promise)
+        export-thread
+        (Thread.
+         #(deliver export-done
+                   (try
+                     (duckdb/query-bytes conn "select 42 n"
+                                         {:format :parquet :max-bytes 1048576})
+                     (catch Throwable error error))))
+        close-thread (Thread. #(deliver close-done (do (.close conn) true)))]
+    (try
+      (with-redefs-fn
+        {execute-var
+         (fn [& args]
+           (deliver entered true)
+           @release
+           (apply original-execute args))}
+        (fn []
+          (.start export-thread)
+          (check "export reaches COPY while owning the handle lock"
+                 true (deref entered 2000 ::timeout))
+          (.start close-thread)
+          (check "close cannot retire the handle during staged export"
+                 ::timeout (deref close-done 100 ::timeout))
+          (deliver release true)
+          (check "staged export completes before close" true
+                 (map? (deref export-done 2000 ::timeout)))
+          (check "waiting close retires after export cleanup" true
+                 (deref close-done 2000 ::timeout))))
+      (finally
+        (deliver release true)
+        (.close conn)))))
 
 (defn -main [& _]
   (reset! failures 0)
@@ -549,6 +1056,14 @@
     (.close conn) (.close conn)
     (check "idempotent close and use-after-close" true
            (throws? #(jdbc/fetch conn "select 1")))
+    (let [error (thrown #(export/query-bytes
+                          conn "select 1" {:format :parquet}))]
+      (check "encoded query rejects an ordinary closed connection as SQLException"
+             true (instance? java.sql.SQLException error))
+      (check "closed encoded query reports the direct shim diagnostic"
+             "connection is closed" (ex-message error))
+      (check "direct closed-connection SQLException has no invented cause"
+             nil (ex-cause error)))
     (check "Appender rejects an ordinary closed connection"
            true
            (throws? #(jdbc.duckdb/append-rows!
@@ -557,7 +1072,19 @@
     (check "Appender rejects an ordinary connection owned by another driver"
            true
            (throws? #(jdbc.duckdb/append-rows!
-                      sqlite {:table "anything" :columns ["id"]} []))))
+                      sqlite {:table "anything" :columns ["id"]} [])))
+    (let [error (thrown #(export/query-bytes
+                          sqlite "select 1" {:format :parquet}))]
+      (check "encoded query rejects another driver as SQLException" true
+             (instance? java.sql.SQLFeatureNotSupportedException error))
+      (check "wrong-driver query reports the direct capability diagnostic" true
+             (boolean (re-find #"does not support query-bytes"
+                               (ex-message error))))
+      (check "direct unsupported-capability SQLException has no invented cause"
+             nil (ex-cause error))))
+  (run-posix-staging-checks!)
+  (run-query-bytes-checks!)
+  (run-export-close-lock-check!)
   (property/run-properties!)
   (if (zero? @failures) (println "all checks passed")
       (throw (ex-info (str @failures " checks failed") {:failures @failures}))))

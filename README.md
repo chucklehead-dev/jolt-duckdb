@@ -73,6 +73,35 @@ inside `jdbc/atomic` with that same connection.
 DuckDB transactions are exposed as flat transactions; nested savepoints and
 generated keys are rejected by the shared capability layer.
 
+## Bounded Parquet export
+
+The driver implements the neutral `db.export/QueryBytesDriver` capability for
+Parquet only:
+
+```clojure
+(require '[jdbc.duckdb :as duckdb])
+
+(duckdb/query-bytes
+ conn ["select id, message from events where id > ?" 100]
+ {:format :parquet :max-rows 10000 :max-bytes 16777216})
+```
+
+The query must be a single balanced `SELECT` or `WITH` form. It is nested below
+a generated outer row limit while its positional parameters remain bound. COPY
+stages to a libc `mkdtemp` directory because DuckDB does not bind its output
+path. The directory and its `0700` mode are created atomically; only the adapter
+generates and quotes the fixed private file literal. After COPY, the adapter
+opens that file with `O_NOFOLLOW`, verifies the opened descriptor is a regular
+file, rejects its size before allocation, performs bounded short-read/EINTR
+handling, proves EOF with one extra-byte read, and verifies the descriptor size
+again. File and directory deletion is attempted on success, query failure,
+oversize rejection, and read failure; a cleanup error fails the operation after
+both paths have been attempted. No path is accepted, returned, or retained in
+public error diagnostics. The capability advertises
+`:staging :private-temp-file` so hosts can account for that implementation
+choice. This staging path supports the same published Linux/macOS amd64/arm64
+targets as the native driver and remains compatible with Jolt v0.7.27.
+
 ## Development
 
 Install the pinned native library and run the full driver suite:

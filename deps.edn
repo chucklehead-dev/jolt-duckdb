@@ -1,10 +1,15 @@
 {:paths ["clj"]
 
+ ;; Secure Parquet staging resolves mkdtemp/open/fstat/read/close from libc in
+ ;; the running process. This keeps standalone builds honest about that native
+ ;; surface while remaining compatible with installed Jolt v0.7.27.
+ :jolt/native [{:name "libc (private Parquet staging)" :process true}]
+
  ;; This library implements db.driver/Driver and calls db.driver/register!
  ;; from jdbc.duckdb, as the other db adapters do from their namespaces.
  :deps {io.github.casselc/db
         {:git/url "https://github.com/casselc/db.git"
-         :git/sha "25f5cb08ac6f1d598e5621782a2318343710c61a"}
+         :git/sha "a55c554a66d8f5e9e5198e238773f8218f6050d7"}
         com.github.seancorfield/honeysql
         {:git/url "https://github.com/seancorfield/honeysql.git"
          :git/sha "308d5a741825cb13ded6d4766041306a61181acb"}}

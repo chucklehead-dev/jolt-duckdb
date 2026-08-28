@@ -7,6 +7,7 @@
             [jdbc.core :as jdbc]
             [jdbc.duckdb :as duckdb]
             [jdbc.duckdb.native :as native]
+            [jdbc.duckdb.posix :as posix]
             [jdbc.proto :as proto]))
 
 (def ^:private base-options
@@ -24,6 +25,14 @@
 
 (defn- throws? [f]
   (try (f) false (catch Throwable _ true)))
+
+(defn- private-native-var [symbol]
+  (or (ns-resolve 'jdbc.duckdb.native symbol)
+      (throw (ex-info "missing private DuckDB export var"
+                      {:symbol symbol}))))
+
+(defn- path-exists? [path]
+  (java.nio.file.Files/exists path (make-array java.nio.file.LinkOption 0)))
 
 (defn- run-property! [name options body]
   (let [seed (System/getenv "HEGEL_SEED")
@@ -353,6 +362,60 @@
          (finally
            (.close conn)))))))
 
+(defn- export-failure-cleanup-property! []
+  (run-property!
+   "duckdb/export-failure-cleanup"
+   {:test-cases 16}
+   (fn [_]
+     (let [stage (h/draw! (g/sampled-from [:copy :oversize :read :delete]))
+           conn (jdbc/connection "duckdb::memory:")
+           handle (:handle (shim/driver-context (proto/connection conn) :duckdb))
+           create-var (private-native-var 'create-export-staging!)
+           execute-var (private-native-var 'execute-export-copy!)
+           read-var #'posix/read-regular-file-bounded
+           delete-var (private-native-var 'delete-staged-path!)
+           original-create @create-var
+           original-execute @execute-var
+           original-read @read-var
+           original-delete @delete-var
+           staging (atom nil)
+           replacements
+           {create-var (fn [] (let [value (original-create)]
+                                (reset! staging value) value))
+            execute-var (if (= stage :copy)
+                          (fn [& _] (throw (ex-info "injected COPY failure" {})))
+                          original-execute)
+            read-var (case stage
+                       :oversize
+                       (fn [_ maximum]
+                         (throw (ex-info "injected byte limit"
+                                         {:jdbc/sql-error true
+                                          :type ::posix/byte-limit
+                                          :actual-bytes (inc maximum)
+                                          :maximum-bytes maximum})))
+                       :read
+                       (fn [& _] (throw (ex-info "injected read failure" {})))
+                       original-read)
+            delete-var (if (= stage :delete)
+                         (fn [path]
+                           (original-delete path)
+                           (throw (ex-info "injected delete report" {})))
+                         original-delete)}]
+       (try
+         (require! "duckdb/export-failure/must-fail" true
+                   (with-redefs-fn
+                     replacements
+                     #(throws? (fn [] (native/query-parquet-bytes
+                                       handle "select ? n" [42]
+                                       {:format :parquet :max-rows 1
+                                        :max-bytes 1048576})))))
+         (require! "duckdb/export-failure/file-cleanup" false
+                   (path-exists? (:file @staging)))
+         (require! "duckdb/export-failure/directory-cleanup" false
+                   (path-exists? (:directory @staging)))
+         (finally
+           (.close conn)))))))
+
 (defn run-properties! []
   (println "DuckDB Hegel properties")
   (scalar-roundtrips!)
@@ -364,4 +427,5 @@
   (multi-chunk-roundtrips!)
   (appender-roundtrips!)
   (appender-swarm!)
-  (lifecycle-swarm!))
+  (lifecycle-swarm!)
+  (export-failure-cleanup-property!))

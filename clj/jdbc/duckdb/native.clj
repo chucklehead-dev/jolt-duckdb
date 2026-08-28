@@ -9,6 +9,7 @@
   `jolt -M:setup-native` (jdbc.duckdb.install) rather than downloading
   anything."
   (:require [clojure.string :as str]
+            [jdbc.duckdb.posix :as posix]
             [jdbc.proto :as proto]
             [jolt.ffi :as ffi]))
 
@@ -336,8 +337,11 @@
 
 (def ^:private DUCKDB-SUCCESS 0)
 
-(defn- sql-ex [message data]
-  (ex-info message (assoc data :jdbc/sql-error true)))
+(defn- sql-ex
+  ([message data]
+   (ex-info message (assoc data :jdbc/sql-error true)))
+  ([message data cause]
+   (ex-info message (assoc data :jdbc/sql-error true) cause)))
 
 ;; --- config / open / connect / close --------------------------------------
 
@@ -910,18 +914,203 @@
         (duckdb-destroy-result result-ptr)
         (ffi/free result-ptr)))))
 
+(defn- query-raw-locked [handle sql params]
+  (let [conn (live-conn! handle)
+        stmt (prepare! conn sql)]
+    (try
+      (bind-params! stmt params)
+      (execute-and-decode! stmt)
+      (finally (destroy-prepare! stmt)))))
+
 (defn query-raw
   "Run `sql` once with `params` (a seq); return {:labels [...] :rows [[...]]
   :count n}, where :count is duckdb_rows_changed for a statement with no
   result columns and 0 otherwise."
   [handle sql params]
   (locking (:lock handle)
-    (let [conn (live-conn! handle)
-          stmt (prepare! conn sql)]
-      (try
-        (bind-params! stmt params)
-        (execute-and-decode! stmt)
-        (finally (destroy-prepare! stmt))))))
+    (query-raw-locked handle sql params)))
+
+;; --- bounded Parquet export -------------------------------------------------
+
+(defn- validate-encoded-sql! [sql]
+  (when-not (string? sql)
+    (throw (sql-ex "DuckDB encoded query must be SQL text"
+                   {:type ::invalid-export-query})))
+  (let [trimmed (str/trim sql)
+        n (count sql)]
+    (when-not (re-find #"(?i)^(select|with)\b" trimmed)
+      (throw (sql-ex "DuckDB encoded query must begin with SELECT or WITH"
+                     {:type ::invalid-export-query})))
+    ;; The trusted query is nested in a generated FROM subquery. Keeping its
+    ;; lexical structure balanced prevents it from closing that subquery,
+    ;; commenting out the generated LIMIT, or beginning another statement.
+    (loop [i 0 mode :code block-depth 0 paren-depth 0]
+      (if (= i n)
+        (do
+          (when-not (or (= mode :code) (= mode :line))
+            (throw (sql-ex "DuckDB encoded query has an unterminated quoted form or comment"
+                           {:type ::invalid-export-query :mode mode})))
+          (when-not (zero? paren-depth)
+            (throw (sql-ex "DuckDB encoded query has unbalanced parentheses"
+                           {:type ::invalid-export-query :depth paren-depth})))
+          sql)
+        (let [c (nth sql i)
+              next-c (when (< (inc i) n) (nth sql (inc i)))]
+          (case mode
+            :code
+            (cond
+              (= c \;)
+              (throw (sql-ex "DuckDB encoded query may not contain a statement separator"
+                             {:type ::invalid-export-query :index i}))
+              (= c \() (recur (inc i) :code 0 (inc paren-depth))
+              (= c \))
+              (if (zero? paren-depth)
+                (throw (sql-ex "DuckDB encoded query may not close its generated subquery"
+                               {:type ::invalid-export-query :index i}))
+                (recur (inc i) :code 0 (dec paren-depth)))
+              (= c \') (recur (inc i) :single 0 paren-depth)
+              (= c \u0022) (recur (inc i) :double 0 paren-depth)
+              (= c \`) (recur (inc i) :backtick 0 paren-depth)
+              (and (= c \-) (= next-c \-))
+              (recur (+ i 2) :line 0 paren-depth)
+              (and (= c \/) (= next-c \*))
+              (recur (+ i 2) :block 1 paren-depth)
+              :else (recur (inc i) :code 0 paren-depth))
+
+            :line
+            (recur (inc i) (if (= c \newline) :code :line) 0 paren-depth)
+
+            :block
+            (cond
+              (and (= c \/) (= next-c \*))
+              (recur (+ i 2) :block (inc block-depth) paren-depth)
+              (and (= c \*) (= next-c \/))
+              (let [depth (dec block-depth)]
+                (recur (+ i 2) (if (zero? depth) :code :block)
+                       depth paren-depth))
+              :else (recur (inc i) :block block-depth paren-depth))
+
+            (let [quote (case mode :single \' :double \u0022 :backtick \`)]
+              (cond
+                (and (= c quote) (= next-c quote))
+                (recur (+ i 2) mode block-depth paren-depth)
+                (= c quote)
+                (recur (inc i) :code 0 paren-depth)
+                :else (recur (inc i) mode block-depth paren-depth)))))))))
+
+(defn- sql-string-literal [value]
+  (str "'" (str/replace (str value) "'" "''") "'"))
+
+(defn- create-export-staging! []
+  ;; libc mkdtemp creates the directory and its 0700 mode atomically. Jolt
+  ;; v0.7.27's Files shim performs mkdir then chmod, leaving a permission window
+  ;; that is not sufficient for a :private-temp-file capability.
+  (let [directory (posix/atomic-private-directory)]
+    (try
+      {:directory directory :file (.resolve directory "result.parquet")}
+      (catch Throwable error
+        (let [cleanup-error
+              (try (java.nio.file.Files/deleteIfExists directory) nil
+                   (catch Throwable cleanup-error cleanup-error))]
+          (throw
+           (sql-ex "DuckDB Parquet export staging initialization failed"
+                   (cond-> {:type ::export-staging-init-failed
+                            :error-class (str (class error))}
+                     cleanup-error
+                     (assoc :cleanup-error-class
+                            (str (class cleanup-error)))))))))))
+
+(defn- delete-staged-path! [path]
+  (java.nio.file.Files/deleteIfExists path))
+
+(defn- cleanup-staging-errors [{:keys [file directory]}]
+  (reduce
+   (fn [errors [target path]]
+     (try
+       (delete-staged-path! path)
+       errors
+       (catch Throwable error
+         ;; Deletion exceptions commonly contain their pathname. Retain only
+         ;; logical target and structured type information at the public edge.
+         (conj errors {:target target
+                       :error-class (str (class error))
+                       :error-type (:type (ex-data error))}))))
+   [] [[:file file] [:directory directory]]))
+
+(defn- safe-staging-error [error]
+  (if (:jdbc/sql-error (ex-data error))
+    error
+    (sql-ex "DuckDB Parquet export staging failed"
+            {:type ::export-staging-failed
+             :error-class (str (class error))})))
+
+(defn- with-export-staging [operation]
+  (let [staging (create-export-staging!)
+        outcome (try {:value (operation staging)}
+                     (catch Throwable error
+                       {:error (safe-staging-error error)}))
+        cleanup-errors (cleanup-staging-errors staging)
+        primary (:error outcome)]
+    (cond
+      (seq cleanup-errors)
+      (throw
+       (sql-ex "DuckDB Parquet export staging cleanup failed"
+               {:type ::export-cleanup-failed
+                :primary-type (some-> primary ex-data :type)
+                :primary-message (some-> primary ex-message)
+                :cleanup-errors cleanup-errors}))
+
+      primary (throw primary)
+      :else (:value outcome))))
+
+(defn- bounded-copy-sql [sql output-path]
+  (str "COPY (SELECT * FROM (\n" sql
+       "\n) AS jolt_duckdb_encoded_result LIMIT ?) TO "
+       (sql-string-literal output-path) " (FORMAT PARQUET)"))
+
+(defn- execute-export-copy! [handle sql params]
+  (try
+    (query-raw-locked handle sql params)
+    (catch Exception error
+      ;; DuckDB may echo the generated COPY SQL, including its private path.
+      ;; Preserve only path-free structured identity at the public boundary.
+      (throw (sql-ex "DuckDB Parquet export COPY failed"
+                     {:type ::export-copy-failed
+                      :duckdb-error-type (:type (ex-data error))
+                      :error-class (str (class error))})))))
+
+(defn query-parquet-bytes
+  "Run one validated SELECT under the handle lock and return owned Parquet bytes.
+
+  The generated output path lives in a unique private directory, is quoted only
+  by this implementation. Deletion of the file and directory is attempted on
+  every outcome, and cleanup failure fails the operation."
+  [handle sql params {:keys [format max-rows max-bytes]}]
+  (when-not (instance? DuckdbHandle handle)
+    (throw (sql-ex "DuckDB encoded query requires an owned DuckdbHandle"
+                   {:type ::invalid-export-handle})))
+  (when-not (= :parquet format)
+    (throw (sql-ex "DuckDB encoded query supports only Parquet"
+                   {:type ::invalid-export-format :format format})))
+  (when-not (and (integer? max-rows) (pos? max-rows)
+                 (integer? max-bytes) (pos? max-bytes))
+    (throw (sql-ex "DuckDB encoded query requires positive result caps"
+                   {:type ::invalid-export-limits})))
+  (when-not (or (nil? params) (sequential? params))
+    (throw (sql-ex "DuckDB encoded query parameters must be sequential"
+                   {:type ::invalid-export-params})))
+  (let [sql (validate-encoded-sql! sql)]
+    (locking (:lock handle)
+      (live-conn! handle)
+      (with-export-staging
+       (fn [{:keys [file]}]
+         (execute-export-copy!
+          handle (bounded-copy-sql sql (str file)) (conj (vec params) max-rows))
+         ;; Open without following links, fstat that descriptor before any
+         ;; allocation, read exactly its bounded size, prove EOF, and fstat it
+         ;; again. No path-based stat/read race remains.
+         (let [bytes (posix/read-regular-file-bounded file max-bytes)]
+           {:byte-count (alength bytes) :bytes bytes}))))))
 
 ;; --- high-throughput row appender -------------------------------------------
 
