@@ -533,6 +533,16 @@
 (defn -main [& _]
   (reset! failures 0)
   (println "DuckDB driver conformance")
+  ;; Jolt 0.8 changed the indistinguishable four-argument write order to
+  ;; pointer/type/value/offset. Distinct non-zero values make a regression
+  ;; observable before it can corrupt a DuckDB struct or out-parameter.
+  (ffi/with-alloc [p 128]
+    (ffi/write-array p (byte-array 128))
+    (ffi/write p :uint8 73 19)
+    (check "Jolt 0.8 FFI write places the value at the requested offset"
+           73 (ffi/read p :uint8 19))
+    (check "Jolt 0.8 FFI write does not transpose value and offset"
+           0 (ffi/read p :uint8 73)))
   (check "unsupported result errors identify column and physical type"
          {:column 3 :type 999}
          (select-keys

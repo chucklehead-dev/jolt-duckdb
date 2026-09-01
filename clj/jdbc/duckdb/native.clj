@@ -354,7 +354,7 @@
 (defn- destroy-config! [cfg]
   (when-not (ffi/null? cfg)
     (ffi/with-out [p :pointer]
-      (ffi/write p :pointer 0 cfg)
+      (ffi/write p :pointer cfg 0)
       (duckdb-destroy-config p))))
 
 ;; No hidden extension autoinstall/autoload, and no community extensions:
@@ -362,7 +362,7 @@
 ;; reaching the network.
 (defn- create-config! []
   (let [cfg (ffi/with-out [cfgp :pointer]
-              (ffi/write cfgp :pointer 0 ffi/null)
+              (ffi/write cfgp :pointer ffi/null 0)
               (let [rc (duckdb-create-config cfgp)]
                 (when-not (= DUCKDB-SUCCESS rc)
                   (throw (sql-ex "duckdb_create_config failed" {:rc rc}))))
@@ -381,7 +381,7 @@
 (defn- close-database! [db]
   (when-not (ffi/null? db)
     (ffi/with-out [p :pointer]
-      (ffi/write p :pointer 0 db)
+      (ffi/write p :pointer db 0)
       (duckdb-close p))))
 
 (defn- open-database! [path]
@@ -389,9 +389,9 @@
     (try
       (ffi/with-c-string [path-ptr path]
         (ffi/with-out [dbp :pointer]
-          (ffi/write dbp :pointer 0 ffi/null)
+          (ffi/write dbp :pointer ffi/null 0)
           (ffi/with-out [errp :pointer]
-            (ffi/write errp :pointer 0 ffi/null)
+            (ffi/write errp :pointer ffi/null 0)
             (let [rc (duckdb-open-ext path-ptr dbp cfg errp)
                   db (ffi/read dbp :pointer)
                   err-ptr (ffi/read errp :pointer)]
@@ -409,12 +409,12 @@
 (defn- disconnect! [conn]
   (when-not (ffi/null? conn)
     (ffi/with-out [p :pointer]
-      (ffi/write p :pointer 0 conn)
+      (ffi/write p :pointer conn 0)
       (duckdb-disconnect p))))
 
 (defn- connect! [db]
   (ffi/with-out [connp :pointer]
-    (ffi/write connp :pointer 0 ffi/null)
+    (ffi/write connp :pointer ffi/null 0)
     (let [rc (duckdb-connect db connp)
           conn (ffi/read connp :pointer)]
       (if (and (= DUCKDB-SUCCESS rc) (not (ffi/null? conn)))
@@ -499,10 +499,10 @@
         lower (mod unscaled base)
         upper (quot (- unscaled lower) base)]
     (ffi/with-layout [decimal decimal-layout]
-      (ffi/write decimal :uint8 0 width)
-      (ffi/write decimal :uint8 1 scale)
-      (ffi/write decimal :uint64 8 lower)
-      (ffi/write decimal :int64 16 upper)
+      (ffi/write decimal :uint8 width 0)
+      (ffi/write decimal :uint8 scale 1)
+      (ffi/write decimal :uint64 lower 8)
+      (ffi/write decimal :int64 upper 16)
       (duckdb-bind-decimal stmt i decimal))))
 
 (defn- bind-date! [stmt i v]
@@ -511,7 +511,7 @@
       (throw (sql-ex "DuckDB DATE bind is outside the int32 day range"
                      {:index i :epoch-day days})))
     (ffi/with-layout [date date-layout]
-      (ffi/write date :int32 0 days)
+      (ffi/write date :int32 days 0)
       (duckdb-bind-date stmt i date))))
 
 (defn- bind-timestamp! [stmt i v]
@@ -529,13 +529,13 @@
         (throw (sql-ex "DuckDB TIMESTAMP bind is outside the finite int64 microsecond range"
                        {:index i :value (str v)})))
       (ffi/with-layout [timestamp timestamp-layout]
-        (ffi/write timestamp :int64 0 micros)
+        (ffi/write timestamp :int64 micros 0)
         (duckdb-bind-timestamp stmt i timestamp)))))
 
 (defn- destroy-value! [value]
   (when-not (ffi/null? value)
     (ffi/with-out [p :pointer]
-      (ffi/write p :pointer 0 value)
+      (ffi/write p :pointer value 0)
       (duckdb-destroy-value p))))
 
 (defn- bind-owned-value! [stmt i value]
@@ -613,13 +613,13 @@
 (defn- destroy-prepare! [stmt]
   (when-not (ffi/null? stmt)
     (ffi/with-out [p :pointer]
-      (ffi/write p :pointer 0 stmt)
+      (ffi/write p :pointer stmt 0)
       (duckdb-destroy-prepare p))))
 
 (defn- prepare! [conn sql]
   (ffi/with-c-string [sql-ptr sql]
     (ffi/with-out [stmtp :pointer]
-      (ffi/write stmtp :pointer 0 ffi/null)
+      (ffi/write stmtp :pointer ffi/null 0)
       (let [rc (duckdb-prepare conn sql-ptr stmtp)
             stmt (ffi/read stmtp :pointer)]
         (if (and (= DUCKDB-SUCCESS rc) (not (ffi/null? stmt)))
@@ -776,7 +776,7 @@
 (defn- destroy-logical-type! [logical-type]
   (when-not (ffi/null? logical-type)
     (ffi/with-out [p :pointer]
-      (ffi/write p :pointer 0 logical-type)
+      (ffi/write p :pointer logical-type 0)
       (duckdb-destroy-logical-type p))))
 
 (defn- decimal-string [unscaled scale]
@@ -862,7 +862,7 @@
 (defn- destroy-data-chunk! [chunk]
   (when-not (ffi/null? chunk)
     (ffi/with-out [p :pointer]
-      (ffi/write p :pointer 0 chunk)
+      (ffi/write p :pointer chunk 0)
       (duckdb-destroy-data-chunk p))))
 
 ;; duckdb_result_return_type values (duckdb.h): 1 = CHANGED_ROWS (INSERT/
@@ -1134,7 +1134,7 @@
 (defn- destroy-appender! [appender]
   (when-not (ffi/null? appender)
     (ffi/with-out [p :pointer]
-      (ffi/write p :pointer 0 appender)
+      (ffi/write p :pointer appender 0)
       ;; This is the sole ownership handoff. Callers never close/free the same
       ;; pointer elsewhere; close only flushes and does not destroy.
       (let [rc (duckdb-appender-destroy p)]
@@ -1144,7 +1144,7 @@
 
 (defn- create-appender! [conn schema table]
   (ffi/with-out [out :pointer]
-    (ffi/write out :pointer 0 ffi/null)
+    (ffi/write out :pointer ffi/null 0)
     (let [rc (duckdb-appender-create conn schema table out)
           appender (ffi/read out :pointer)]
       (if (and (= DUCKDB-SUCCESS rc) (not (ffi/null? appender)))
@@ -1245,10 +1245,10 @@
   (let [unscaled (decimal-for-target! value width scale row column)
         {:keys [lower upper]} (integer-words unscaled false)]
     (ffi/with-layout [decimal decimal-layout]
-      (ffi/write decimal :uint8 0 width)
-      (ffi/write decimal :uint8 1 scale)
-      (ffi/write decimal :uint64 8 lower)
-      (ffi/write decimal :int64 16 upper)
+      (ffi/write decimal :uint8 width 0)
+      (ffi/write decimal :uint8 scale 1)
+      (ffi/write decimal :uint64 lower 8)
+      (ffi/write decimal :int64 upper 16)
       (duckdb-create-decimal decimal))))
 
 (defn- timestamp-units! [value type row column]
@@ -1277,7 +1277,7 @@
 
 (defn- append-created-timestamp! [appender type units]
   (ffi/with-layout [p timestamp-layout]
-    (ffi/write p :int64 0 units)
+    (ffi/write p :int64 units 0)
     (append-owned-value!
      appender
      (case type
@@ -1326,7 +1326,7 @@
                (throw (sql-ex "TIME appender column requires microsecond precision"
                               {:type ::appender-precision :row row :column column})))
              (ffi/with-layout [p timestamp-layout]
-               (ffi/write p :int64 0 (quot nanos 1000))
+               (ffi/write p :int64 (quot nanos 1000) 0)
                (duckdb-append-time appender p)))
            (throw (sql-ex "TIME appender column requires LocalTime"
                           {:type ::appender-value-type :row row :column column})))
