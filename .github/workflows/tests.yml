@@ -10,19 +10,19 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
-      JOLT_CACHE_DIR: ${{ github.workspace }}/.jolt-cache-v0.7.27
-      JOLT_GITLIBS_DIR: ${{ github.workspace }}/.jolt-gitlibs-v0.7.27
+      JOLT_CACHE_DIR: ${{ github.workspace }}/.jolt-cache-v0.8.34
+      JOLT_GITLIBS_DIR: ${{ github.workspace }}/.jolt-gitlibs-v0.8.34
     steps:
       - uses: actions/checkout@v4
-      - name: Install Jolt v0.7.27
+      - name: Install Jolt v0.8.34
         run: |
           set -euo pipefail
           install_dir="$RUNNER_TEMP/jolt-bin"
-          curl -fsSL https://raw.githubusercontent.com/jolt-lang/jolt/v0.7.27/install \
-            | bash -s -- --dir "$install_dir" --version 0.7.27
+          curl -fsSL https://raw.githubusercontent.com/jolt-lang/jolt/v0.8.34/install \
+            | bash -s -- --dir "$install_dir" --version 0.8.34
           echo "$install_dir" >> "$GITHUB_PATH"
       - name: Assert Jolt version
-        run: test "$(jolt --version)" = "jolt v0.7.27"
+        run: test "$(jolt --version)" = "jolt v0.8.34"
       - name: Install pinned DuckDB
         run: jolt -M:setup-native
       - name: Install pinned Hegel native library

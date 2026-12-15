@@ -166,7 +166,7 @@
                                :type ::file-changed
                                :expected-bytes expected
                                :actual-bytes offset})))
-            (ffi/read-into! buffer bytes offset n)
+            (ffi/read-into! buffer :byte bytes 0 offset n)
             (recur (+ offset n)))
           ;; One bounded extra-byte read proves EOF without allocating max+1.
           (let [extra (read-once! fd buffer 1)]

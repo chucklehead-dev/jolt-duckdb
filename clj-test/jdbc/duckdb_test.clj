@@ -533,6 +533,16 @@
 (defn -main [& _]
   (reset! failures 0)
   (println "DuckDB driver conformance")
+  ;; Jolt 0.8 changed the indistinguishable four-argument write order to
+  ;; pointer/type/value/offset. Distinct non-zero values make a regression
+  ;; observable before it can corrupt a DuckDB struct or out-parameter.
+  (ffi/with-alloc [p 128]
+    (ffi/write-array p (byte-array 128))
+    (ffi/write p :uint8 73 19)
+    (check "Jolt 0.8 FFI write places the value at the requested offset"
+           73 (ffi/read p :uint8 19))
+    (check "Jolt 0.8 FFI write does not transpose value and offset"
+           0 (ffi/read p :uint8 73)))
   (check "unsupported result errors identify column and physical type"
          {:column 3 :type 999}
          (select-keys
@@ -551,6 +561,16 @@
     (check "nil binding" 1 (jdbc/execute! conn ["insert into item values (?, ?, ?)" 2 nil (byte-array [])]))
     (check "scalar decoding" {:b true :i 42 :d 1.5 :s "hello" :n nil}
            (jdbc/fetch-one conn "select true b, 42::bigint i, 1.5::double d, 'hello' s, NULL::varchar n"))
+    (let [destroy-var (private-native-var 'destroy-data-chunk!)
+          destroy @destroy-var
+          releases (atom 0)]
+      (with-redefs-fn
+        {(private-native-var 'duckdb-data-chunk-get-vector)
+         (fn [_ _] (throw (ex-info "injected vector failure" {})))
+         destroy-var (fn [chunk] (swap! releases inc) (destroy chunk))}
+        #(check "column setup failure escapes the decoder" true
+                (throws? (fn [] (jdbc/fetch-one conn "select 1")))))
+      (check "column setup failure releases the fetched chunk once" 1 @releases))
     (check "unsigned scalar boundaries decode exactly"
            {:u8_min 0 :u8_max 255
             :u16_min 0 :u16_max 65535
@@ -600,6 +620,11 @@
       (check "TIMESTAMP decoding uses LocalDateTime" java.time.LocalDateTime (class (:ts row)))
       (check "TIMESTAMP decoding preserves negative subsecond values"
              "1969-12-31T23:59:59.999999" (str (:ts row))))
+    (check "TIMESTAMP preserves microseconds beyond signed 32-bit epochs"
+           ["1970-01-01T00:35:48" "1969-12-31T23:24:12"]
+           (mapv (comp str :ts)
+                 (jdbc/fetch conn (str "select make_timestamp(us) as ts from "
+                                       "(values (2148000000), (-2148000000)) t(us) order by us desc"))))
     (let [uuid-zero (java.util.UUID/fromString "00000000-0000-0000-0000-000000000000")
           uuid-high (java.util.UUID/fromString "ffffffff-ffff-ffff-ffff-ffffffffffff")
           row (jdbc/fetch-one

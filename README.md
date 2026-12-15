@@ -3,7 +3,8 @@
 An in-process DuckDB driver for Jolt's shared `jdbc.core` driver SPI.
 Requiring `jdbc.duckdb` registers `duckdb:` without loading or downloading the
 native library. Run `jolt -M:setup-native` for the pinned DuckDB 1.5.5 release,
-or set `JOLT_DUCKDB_LIB`.
+or set `JOLT_DUCKDB_LIB`. This release requires Jolt 0.8.34 or newer and uses
+the value-before-offset `jolt.ffi/write` contract introduced in 0.8.0.
 
 Add the library to `deps.edn`, pinning the exact commit you intend to deploy:
 
@@ -102,7 +103,7 @@ both paths have been attempted. No path is accepted, returned, or retained in
 public error diagnostics. The capability advertises
 `:staging :private-temp-file` so hosts can account for that implementation
 choice. This staging path supports the same published Linux/macOS amd64/arm64
-targets as the native driver and remains compatible with Jolt v0.7.27.
+targets as the native driver.
 
 ## Development
 
@@ -110,6 +111,7 @@ Install the pinned native library and run the full driver suite:
 
 ```sh
 jolt -M:setup-native
+jolt -A:test -m hegel.install
 jolt -M:test
 ```
 
