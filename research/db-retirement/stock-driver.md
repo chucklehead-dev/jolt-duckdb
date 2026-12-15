@@ -15,23 +15,28 @@ Using mod for the subsecond remainder fixes both LocalDateTime and Instant.
 The suite also covers nonzero FFI offsets, cleanup after a column setup
 exception, multi-chunk results, Appender transactions and Parquet readback.
 
-The checked-in DB revision 0c559d78 failed at timestamp decoding with its
-transitive time dependency. Published DB main cb06349c alone also failed.
-Both passing runs selected the following published Git revisions for the
-test process only. No local DB checkout participated.
+## Published fork qualification
+
+Both seeds passed with the production pin
+`casselc/db` at `3f724e7e1119161a44a70a47f0d9a0f3f365f704`.
+The production and test classpaths resolved the same Git revision and
+its transitive `jolt-lang/time` at `80e5fc22d9ddd8ee2f2f525580fbc643d0ecba4c`.
+No local DB checkout or command-line dependency override participated.
+
+Run from the DuckDB checkout in the workspace with the native libraries installed.
 
 ```sh
-export HEGEL_SEED=20261214
-/home/chuck/ai-src/tools/jolt-with-chez-10.4.1 \
-  /home/chuck/ai-src/artifacts/jolt-0834-compat-20261214/runtime/jolt-v0.8.34-x86_64-linux/jolt \
-  -Srepro -Sdeps '{:deps
-    {io.github.casselc/db
-     {:git/url "https://github.com/casselc/db.git"
-      :git/sha "cb06349c7ffe55e423021e402d4f182f4a27bcf7"}
-     io.github.jolt-lang/time
-     {:git/url "https://github.com/jolt-lang/time.git"
-      :git/sha "80e5fc22d9ddd8ee2f2f525580fbc643d0ecba4c"}}}' -M:test
+set -e
+wrapper=/home/chuck/ai-src/tools/jolt-with-chez-10.4.1
+runtime=/home/chuck/ai-src/artifacts/jolt-0834-compat-20261214/runtime/jolt-v0.8.34-x86_64-linux/jolt
+"$wrapper" "$runtime" -Srepro -Spath
+"$wrapper" "$runtime" -Srepro -A:test -Spath
+for seed in 20261214 8670949455027907979; do
+  HEGEL_SEED=$seed "$wrapper" "$runtime" -Srepro -M:test
+done
 ```
 
-For the pending DB merge, verify the resolved classpath first and repeat
-both seeds against the published revision with its own time dependency.
+The previous DB revision 0c559d78 and interim cb06349c failed at timestamp
+decoding with their default time dependencies. Selecting time 80e5fc22
+separately worked with cb06349c. The published merge now supplies that
+revision directly.

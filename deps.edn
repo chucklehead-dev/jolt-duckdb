@@ -10,7 +10,7 @@
  ;; from jdbc.duckdb, as the other db adapters do from their namespaces.
  :deps {io.github.casselc/db
         {:git/url "https://github.com/casselc/db.git"
-         :git/sha "0c559d78d839f2f9c8cc1a7326a639134134bfac"}}
+         :git/sha "3f724e7e1119161a44a70a47f0d9a0f3f365f704"}}
 
  :aliases {:setup-native {:main-opts ["-m" "jdbc.duckdb.install"]}
            :test {:extra-deps
