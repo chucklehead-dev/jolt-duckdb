@@ -44,7 +44,7 @@
 (defn rejected? [f]
   (try (f) false (catch java.sql.SQLException _ true)))
 
-(defn -main [& _]
+(defn -main [& [mode]]
   (register!)
   (with-open [db (jdbc/connection {:vendor "duckdb"})]
     (check "vendor and binding" [{:n 42}] (jdbc/fetch db ["select cast(? as integer) as n" 42])))
@@ -88,7 +88,14 @@
       (.setAutoCommit c false)
       (reset! calls [])
       (check "savepoint rejected" true (rejected? #(.setSavepoint c)))
-      (println "Savepoint SQL observed with :transactions :flat" @calls)
+      (if (= mode "review")
+        (do
+          (doseq [[label f] [["named savepoint" #(.setSavepoint c "s")]
+                             ["rollback to savepoint" #(.rollback c :sp)]
+                             ["release savepoint" #(.releaseSavepoint c :sp)]]]
+            (check label "0A000" (try (f) (catch java.sql.SQLException e (.getSQLState e)))))
+          (check "no savepoint SQL" [] @calls))
+        (check "control dispatched savepoint" ["SAVEPOINT jdbc_sp_0"] @calls))
       (.rollback c)
       (finally (.close db)))
     (check "closed" true (rejected? #(op :append [[5]])))))

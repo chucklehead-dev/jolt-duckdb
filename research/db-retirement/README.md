@@ -50,3 +50,13 @@ slice. DuckDB needs **flat transactions** where chDB opts out entirely.
 
 Keep the fork pinned until the flat-transaction gap, stock runtime changes
 and full adapter conformance are resolved against a published DB revision.
+
+## Flat transaction review patch
+
+Pass a clean DB checkout at 13a6cd7 as the first argument to run.sh.
+The runner selects assertions by revision. The original prototype passed
+19 checks including the assertion that SAVEPOINT reached the engine.
+The review stack passed 22 checks. Named and unnamed savepoints, rollback
+to a savepoint and release all fail without dispatch. Ordinary rollback
+still undoes an Appender write on the same handle. The other limitations
+above still apply. No production dependency changed.
