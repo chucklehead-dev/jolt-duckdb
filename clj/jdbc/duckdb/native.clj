@@ -354,7 +354,7 @@
 (defn- destroy-config! [cfg]
   (when-not (ffi/null? cfg)
     (ffi/with-out [p :pointer]
-      (ffi/write p :pointer 0 cfg)
+      (ffi/write p :pointer cfg 0)
       (duckdb-destroy-config p))))
 
 ;; No hidden extension autoinstall/autoload, and no community extensions:
@@ -362,7 +362,7 @@
 ;; reaching the network.
 (defn- create-config! []
   (let [cfg (ffi/with-out [cfgp :pointer]
-              (ffi/write cfgp :pointer 0 ffi/null)
+              (ffi/write cfgp :pointer ffi/null 0)
               (let [rc (duckdb-create-config cfgp)]
                 (when-not (= DUCKDB-SUCCESS rc)
                   (throw (sql-ex "duckdb_create_config failed" {:rc rc}))))
@@ -381,7 +381,7 @@
 (defn- close-database! [db]
   (when-not (ffi/null? db)
     (ffi/with-out [p :pointer]
-      (ffi/write p :pointer 0 db)
+      (ffi/write p :pointer db 0)
       (duckdb-close p))))
 
 (defn- open-database! [path]
@@ -389,9 +389,9 @@
     (try
       (ffi/with-c-string [path-ptr path]
         (ffi/with-out [dbp :pointer]
-          (ffi/write dbp :pointer 0 ffi/null)
+          (ffi/write dbp :pointer ffi/null 0)
           (ffi/with-out [errp :pointer]
-            (ffi/write errp :pointer 0 ffi/null)
+            (ffi/write errp :pointer ffi/null 0)
             (let [rc (duckdb-open-ext path-ptr dbp cfg errp)
                   db (ffi/read dbp :pointer)
                   err-ptr (ffi/read errp :pointer)]
@@ -409,12 +409,12 @@
 (defn- disconnect! [conn]
   (when-not (ffi/null? conn)
     (ffi/with-out [p :pointer]
-      (ffi/write p :pointer 0 conn)
+      (ffi/write p :pointer conn 0)
       (duckdb-disconnect p))))
 
 (defn- connect! [db]
   (ffi/with-out [connp :pointer]
-    (ffi/write connp :pointer 0 ffi/null)
+    (ffi/write connp :pointer ffi/null 0)
     (let [rc (duckdb-connect db connp)
           conn (ffi/read connp :pointer)]
       (if (and (= DUCKDB-SUCCESS rc) (not (ffi/null? conn)))
@@ -499,10 +499,10 @@
         lower (mod unscaled base)
         upper (quot (- unscaled lower) base)]
     (ffi/with-layout [decimal decimal-layout]
-      (ffi/write decimal :uint8 0 width)
-      (ffi/write decimal :uint8 1 scale)
-      (ffi/write decimal :uint64 8 lower)
-      (ffi/write decimal :int64 16 upper)
+      (ffi/write decimal :uint8 width 0)
+      (ffi/write decimal :uint8 scale 1)
+      (ffi/write decimal :uint64 lower 8)
+      (ffi/write decimal :int64 upper 16)
       (duckdb-bind-decimal stmt i decimal))))
 
 (defn- bind-date! [stmt i v]
@@ -511,7 +511,7 @@
       (throw (sql-ex "DuckDB DATE bind is outside the int32 day range"
                      {:index i :epoch-day days})))
     (ffi/with-layout [date date-layout]
-      (ffi/write date :int32 0 days)
+      (ffi/write date :int32 days 0)
       (duckdb-bind-date stmt i date))))
 
 (defn- bind-timestamp! [stmt i v]
@@ -529,13 +529,13 @@
         (throw (sql-ex "DuckDB TIMESTAMP bind is outside the finite int64 microsecond range"
                        {:index i :value (str v)})))
       (ffi/with-layout [timestamp timestamp-layout]
-        (ffi/write timestamp :int64 0 micros)
+        (ffi/write timestamp :int64 micros 0)
         (duckdb-bind-timestamp stmt i timestamp)))))
 
 (defn- destroy-value! [value]
   (when-not (ffi/null? value)
     (ffi/with-out [p :pointer]
-      (ffi/write p :pointer 0 value)
+      (ffi/write p :pointer value 0)
       (duckdb-destroy-value p))))
 
 (defn- bind-owned-value! [stmt i value]
@@ -613,13 +613,13 @@
 (defn- destroy-prepare! [stmt]
   (when-not (ffi/null? stmt)
     (ffi/with-out [p :pointer]
-      (ffi/write p :pointer 0 stmt)
+      (ffi/write p :pointer stmt 0)
       (duckdb-destroy-prepare p))))
 
 (defn- prepare! [conn sql]
   (ffi/with-c-string [sql-ptr sql]
     (ffi/with-out [stmtp :pointer]
-      (ffi/write stmtp :pointer 0 ffi/null)
+      (ffi/write stmtp :pointer ffi/null 0)
       (let [rc (duckdb-prepare conn sql-ptr stmtp)
             stmt (ffi/read stmtp :pointer)]
         (if (and (= DUCKDB-SUCCESS rc) (not (ffi/null? stmt)))
@@ -689,10 +689,12 @@
                    {:type type :row row :value value})))
   value)
 
+;; Stock Jolt 0.8.34 can narrow the dividend in compiled Math/floorMod.
+;; mod keeps the full epoch and gives a positive remainder before 1970.
 (defn- local-date-time-from-units [value units-per-second nanos-per-unit type row]
   (let [value (finite-timestamp-value! value type row)
         seconds (Math/floorDiv value units-per-second)
-        nanos (* (Math/floorMod value units-per-second) nanos-per-unit)]
+        nanos (* (mod value units-per-second) nanos-per-unit)]
     (try
       (java.time.LocalDateTime/ofEpochSecond seconds nanos java.time.ZoneOffset/UTC)
       (catch Throwable t
@@ -702,7 +704,7 @@
 (defn- instant-from-micros [value row]
   (let [value (finite-timestamp-value! value TY-TIMESTAMP-TZ row)
         seconds (Math/floorDiv value 1000000)
-        nanos (* (Math/floorMod value 1000000) 1000)]
+        nanos (* (mod value 1000000) 1000)]
     (try
       (java.time.Instant/ofEpochSecond seconds nanos)
       (catch Throwable t
@@ -776,7 +778,7 @@
 (defn- destroy-logical-type! [logical-type]
   (when-not (ffi/null? logical-type)
     (ffi/with-out [p :pointer]
-      (ffi/write p :pointer 0 logical-type)
+      (ffi/write p :pointer logical-type 0)
       (duckdb-destroy-logical-type p))))
 
 (defn- decimal-string [unscaled scale]
@@ -862,7 +864,7 @@
 (defn- destroy-data-chunk! [chunk]
   (when-not (ffi/null? chunk)
     (ffi/with-out [p :pointer]
-      (ffi/write p :pointer 0 chunk)
+      (ffi/write p :pointer chunk 0)
       (duckdb-destroy-data-chunk p))))
 
 ;; duckdb_result_return_type values (duckdb.h): 1 = CHANGED_ROWS (INSERT/
@@ -871,6 +873,23 @@
 ;; 3 = QUERY_RESULT (a real result set, including a 0-row SELECT).
 (def ^:private RETURN-TYPE-CHANGED-ROWS 1)
 (def ^:private RETURN-TYPE-QUERY-RESULT 3)
+
+(defn- decode-chunk! [rows chunk decoders]
+  (try
+    (let [size (duckdb-data-chunk-get-size chunk)
+          columns (mapv (fn [c decoder]
+                          (let [v (duckdb-data-chunk-get-vector chunk c)]
+                            {:data (duckdb-vector-get-data v)
+                             :validity (duckdb-vector-get-validity v)
+                             :decoder decoder}))
+                        (range (count decoders)) decoders)]
+      (reduce (fn [acc r]
+                (conj! acc
+                       (mapv (fn [{:keys [data validity decoder]}]
+                               (when (row-valid? validity r) (decoder data r)))
+                             columns)))
+              rows (range size)))
+    (finally (destroy-data-chunk! chunk))))
 
 (defn- decode-result [result-ptr]
   (if (= RETURN-TYPE-QUERY-RESULT (duckdb-result-return-type result-ptr))
@@ -882,22 +901,7 @@
         (let [chunk (duckdb-fetch-chunk result-ptr)]
           (if (ffi/null? chunk)
             {:labels labels :rows (persistent! rows) :count 0}
-            (let [size (duckdb-data-chunk-get-size chunk)
-                  columns (mapv (fn [c decoder]
-                                  (let [v (duckdb-data-chunk-get-vector chunk c)]
-                                    {:data (duckdb-vector-get-data v)
-                                     :validity (duckdb-vector-get-validity v)
-                                     :decoder decoder}))
-                                (range ncol) decoders)]
-              (try
-                (recur (reduce
-                        (fn [acc r]
-                          (conj! acc
-                                 (mapv (fn [{:keys [data validity decoder]}]
-                                         (when (row-valid? validity r) (decoder data r)))
-                                       columns)))
-                        rows (range size)))
-                (finally (destroy-data-chunk! chunk))))))))
+            (recur (decode-chunk! rows chunk decoders))))))
     ;; CHANGED_ROWS or NOTHING: no result set to hand back, only a count.
     {:labels [] :rows [] :count (duckdb-rows-changed result-ptr)}))
 
@@ -1134,7 +1138,7 @@
 (defn- destroy-appender! [appender]
   (when-not (ffi/null? appender)
     (ffi/with-out [p :pointer]
-      (ffi/write p :pointer 0 appender)
+      (ffi/write p :pointer appender 0)
       ;; This is the sole ownership handoff. Callers never close/free the same
       ;; pointer elsewhere; close only flushes and does not destroy.
       (let [rc (duckdb-appender-destroy p)]
@@ -1144,7 +1148,7 @@
 
 (defn- create-appender! [conn schema table]
   (ffi/with-out [out :pointer]
-    (ffi/write out :pointer 0 ffi/null)
+    (ffi/write out :pointer ffi/null 0)
     (let [rc (duckdb-appender-create conn schema table out)
           appender (ffi/read out :pointer)]
       (if (and (= DUCKDB-SUCCESS rc) (not (ffi/null? appender)))
@@ -1245,10 +1249,10 @@
   (let [unscaled (decimal-for-target! value width scale row column)
         {:keys [lower upper]} (integer-words unscaled false)]
     (ffi/with-layout [decimal decimal-layout]
-      (ffi/write decimal :uint8 0 width)
-      (ffi/write decimal :uint8 1 scale)
-      (ffi/write decimal :uint64 8 lower)
-      (ffi/write decimal :int64 16 upper)
+      (ffi/write decimal :uint8 width 0)
+      (ffi/write decimal :uint8 scale 1)
+      (ffi/write decimal :uint64 lower 8)
+      (ffi/write decimal :int64 upper 16)
       (duckdb-create-decimal decimal))))
 
 (defn- timestamp-units! [value type row column]
@@ -1277,7 +1281,7 @@
 
 (defn- append-created-timestamp! [appender type units]
   (ffi/with-layout [p timestamp-layout]
-    (ffi/write p :int64 0 units)
+    (ffi/write p :int64 units 0)
     (append-owned-value!
      appender
      (case type
@@ -1326,7 +1330,7 @@
                (throw (sql-ex "TIME appender column requires microsecond precision"
                               {:type ::appender-precision :row row :column column})))
              (ffi/with-layout [p timestamp-layout]
-               (ffi/write p :int64 0 (quot nanos 1000))
+               (ffi/write p :int64 (quot nanos 1000) 0)
                (duckdb-append-time appender p)))
            (throw (sql-ex "TIME appender column requires LocalTime"
                           {:type ::appender-value-type :row row :column column})))

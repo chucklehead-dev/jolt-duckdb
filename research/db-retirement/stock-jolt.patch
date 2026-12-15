@@ -1,0 +1,23 @@
+--- a/clj/jdbc/duckdb/native.clj
++++ b/clj/jdbc/duckdb/native.clj
+@@ -891,4 +891,4 @@
+                                 (range ncol) decoders)]
+-              (try
+-                (recur (reduce
++              (recur (try
++                       (reduce
+                         (fn [acc r]
+@@ -898,4 +898,4 @@
+                                        columns)))
+-                        rows (range size)))
+-                (finally (destroy-data-chunk! chunk))))))))
++                        rows (range size))
++                       (finally (destroy-data-chunk! chunk)))))))))
+     ;; CHANGED_ROWS or NOTHING: no result set to hand back, only a count.
+--- a/clj/jdbc/duckdb/posix.clj
++++ b/clj/jdbc/duckdb/posix.clj
+@@ -168,3 +168,3 @@
+                                :actual-bytes offset})))
+-            (ffi/read-into! buffer bytes offset n)
++            (ffi/read-into! buffer :byte bytes 0 offset n)
+             (recur (+ offset n)))
