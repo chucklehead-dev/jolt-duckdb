@@ -152,8 +152,22 @@
             (throw (posix-error :read errno {:target :file}))))
         n))))
 
+;; Probe once, outside the read loop. Jolt 0.8.6 takes a byte array and
+;; destination slice. Newer runtimes also need the type and source offset.
+(def ^:private copy-bytes!
+  (delay
+    (ffi/with-alloc [p 1]
+      (ffi/write p :uint8 0 0)
+      (try
+        (ffi/read-into! p :byte (byte-array 1) 0 0 1)
+        (fn [buffer bytes offset n]
+          (ffi/read-into! buffer :byte bytes 0 offset n))
+        (catch clojure.lang.ArityException _
+          ffi/read-into!)))))
+
 (defn- read-exact-and-eof! [fd expected]
-  (let [bytes (byte-array expected)
+  (let [copy! @copy-bytes!
+        bytes (byte-array expected)
         chunk-size (max 1 (min read-chunk-bytes (inc expected)))]
     (ffi/with-alloc [buffer chunk-size]
       (loop [offset 0]
@@ -166,7 +180,7 @@
                                :type ::file-changed
                                :expected-bytes expected
                                :actual-bytes offset})))
-            (ffi/read-into! buffer :byte bytes 0 offset n)
+            (copy! buffer bytes offset n)
             (recur (+ offset n)))
           ;; One bounded extra-byte read proves EOF without allocating max+1.
           (let [extra (read-once! fd buffer 1)]
